@@ -18,7 +18,10 @@ from .config import (
     OCR_CPU_THREADS,
     OCR_DPI,
     OCR_ENABLE_MKLDNN,
+    OCR_HIGH_RESOURCE,
     OCR_MAX_SIDE,
+    OCR_REC_BATCH_NUM,
+    OCR_USE_GPU,
     OCR_VERSION,
 )
 from .extractors import extract_all
@@ -86,13 +89,19 @@ def _shutdown() -> None:
 
 @app.get("/health")
 def health() -> dict:
+    ocr = get_ocr()
+    use_gpu = bool(getattr(ocr, "_invoice_ocr_use_gpu", False))
     return {
         "status": "ok",
         "ocr_dpi": OCR_DPI,
         "ocr_max_side": OCR_MAX_SIDE,
         "cpu_threads": OCR_CPU_THREADS,
+        "rec_batch_num": OCR_REC_BATCH_NUM,
         "ocr_version": OCR_VERSION,
-        "enable_mkldnn": OCR_ENABLE_MKLDNN,
+        "enable_mkldnn": OCR_ENABLE_MKLDNN and not use_gpu,
+        "use_gpu": use_gpu,
+        "gpu_requested": OCR_USE_GPU,
+        "high_resource": OCR_HIGH_RESOURCE,
     }
 
 

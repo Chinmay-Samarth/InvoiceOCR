@@ -20,6 +20,7 @@ from .config import (
     OCR_MAX_SIDE,
     OCR_REC_BATCH_NUM,
     OCR_USE_ANGLE_CLS,
+    OCR_USE_GPU,
     OCR_VERSION,
 )
 
@@ -97,6 +98,24 @@ _ocr_instance = None
 _ocr_lock = threading.Lock()
 
 
+def _gpu_usable() -> bool:
+    """True when OCR_USE_GPU is set and Paddle was built/run with CUDA."""
+    if not OCR_USE_GPU:
+        return False
+    try:
+        import paddle
+        if not paddle.device.is_compiled_with_cuda():
+            print("OCR_USE_GPU=true but paddlepaddle is CPU-only; falling back to CPU")
+            return False
+        # Place a tiny tensor to confirm a device is actually available
+        paddle.set_device("gpu:0")
+        paddle.zeros([1])
+        return True
+    except Exception as exc:
+        print(f"OCR_USE_GPU=true but GPU init failed ({exc}); falling back to CPU")
+        return False
+
+
 def get_ocr():
     """Lazily create a single shared PaddleOCR instance (model load is slow)."""
     global _ocr_instance
@@ -109,19 +128,23 @@ def get_ocr():
                     cv2.setNumThreads(OCR_CPU_THREADS)
                 except Exception:
                     pass
+                use_gpu = _gpu_usable()
+                # MKLDNN is a CPU path; never combine with GPU.
+                enable_mkldnn = OCR_ENABLE_MKLDNN and not use_gpu
                 from paddleocr import PaddleOCR
                 _ocr_instance = PaddleOCR(
                     use_angle_cls=OCR_USE_ANGLE_CLS,
                     lang="en",
                     show_log=False,
-                    use_gpu=False,
+                    use_gpu=use_gpu,
                     ocr_version=OCR_VERSION,
                     cpu_threads=OCR_CPU_THREADS,
                     rec_batch_num=OCR_REC_BATCH_NUM,
-                    enable_mkldnn=OCR_ENABLE_MKLDNN,
+                    enable_mkldnn=enable_mkldnn,
                     det_limit_side_len=OCR_DET_LIMIT,
                     use_mp=False,
                 )
+                _ocr_instance._invoice_ocr_use_gpu = use_gpu  # type: ignore[attr-defined]
     return _ocr_instance
 
 

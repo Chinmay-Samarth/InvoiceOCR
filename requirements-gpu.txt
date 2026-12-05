@@ -1,0 +1,13 @@
+# GPU Windows/Linux profile — use with Python 3.10
+# Install paddlepaddle-gpu separately via install_gpu_windows.bat (CUDA 11.8).
+# Do NOT also install paddlepaddle (CPU) — they conflict.
+
+paddleocr==2.7.3
+PyMuPDF>=1.23
+numpy<2
+opencv-python-headless
+pydantic>=1.10,<2
+fastapi
+uvicorn[standard]
+python-multipart
+protobuf>=3.20.2,<3.21

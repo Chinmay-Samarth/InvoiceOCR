@@ -4,6 +4,9 @@ Default is the low-CPU profile that kept full PP-OCRv4 accuracy in the bench
 (same field score as 2400px) while staying inside a small server:
 1 thread, recognition batch 1, MKLDNN off, longest side 1600.
 MKLDNN and many threads are what hard-crash the process (ECONNRESET / OOM).
+
+On a high-RAM / GPU Windows box set OCR_USE_GPU=true and raise
+OCR_CPU_THREADS / OCR_MAX_SIDE (see start_ocr_windows_gpu.bat).
 """
 import os
 
@@ -12,9 +15,23 @@ OCR_LOW_MEMORY = os.getenv("OCR_LOW_MEMORY", "false").lower() in (
     "1", "true", "yes",
 )
 
-OCR_DPI = int(os.getenv("OCR_DPI", "120" if OCR_LOW_MEMORY else "150"))
-OCR_MAX_SIDE = int(os.getenv("OCR_MAX_SIDE", "1280" if OCR_LOW_MEMORY else "1600"))
-OCR_DET_LIMIT = int(os.getenv("OCR_DET_LIMIT", "736" if OCR_LOW_MEMORY else "960"))
+# High-resource profile for the new server (more CPU/RAM/GPU).
+OCR_HIGH_RESOURCE = os.getenv("OCR_HIGH_RESOURCE", "false").lower() in (
+    "1", "true", "yes",
+)
+
+OCR_DPI = int(os.getenv(
+    "OCR_DPI",
+    "120" if OCR_LOW_MEMORY else ("150" if not OCR_HIGH_RESOURCE else "200"),
+))
+OCR_MAX_SIDE = int(os.getenv(
+    "OCR_MAX_SIDE",
+    "1280" if OCR_LOW_MEMORY else ("1600" if not OCR_HIGH_RESOURCE else "2400"),
+))
+OCR_DET_LIMIT = int(os.getenv(
+    "OCR_DET_LIMIT",
+    "736" if OCR_LOW_MEMORY else ("960" if not OCR_HIGH_RESOURCE else "1280"),
+))
 
 OCR_USE_ANGLE_CLS = os.getenv("OCR_USE_ANGLE_CLS", "false").lower() in (
     "1", "true", "yes",
@@ -27,13 +44,22 @@ OCR_MAX_PAGES = None if _max_pages in ("0", "") else int(_max_pages)
 
 # One thread is the stable profile on a low-CPU box. More threads raise peak
 # RAM and are what knocked the server over. Override with OCR_CPU_THREADS.
-OCR_CPU_THREADS = max(1, int(os.getenv("OCR_CPU_THREADS", "1")))
-OCR_REC_BATCH_NUM = max(1, int(os.getenv("OCR_REC_BATCH_NUM", "1")))
+_default_threads = "1"
+if OCR_HIGH_RESOURCE:
+    _default_threads = "4"
+OCR_CPU_THREADS = max(1, int(os.getenv("OCR_CPU_THREADS", _default_threads)))
+OCR_REC_BATCH_NUM = max(
+    1,
+    int(os.getenv("OCR_REC_BATCH_NUM", "4" if OCR_HIGH_RESOURCE else "1")),
+)
 
-# MKLDNN hard-crashes the process mid-parse. Leave it off.
+# MKLDNN hard-crashes on Windows mid-parse. Leave it off there.
 OCR_ENABLE_MKLDNN = os.getenv("OCR_ENABLE_MKLDNN", "false").lower() in (
     "1", "true", "yes",
 )
+
+# Requires paddlepaddle-gpu + NVIDIA CUDA (prefer CUDA 11.8 for Paddle 2.6.2).
+OCR_USE_GPU = os.getenv("OCR_USE_GPU", "false").lower() in ("1", "true", "yes")
 
 OCR_VERSION = os.getenv("OCR_VERSION", "PP-OCRv4")
 
