@@ -105,7 +105,12 @@ def _gpu_usable() -> bool:
     try:
         import paddle
         if not paddle.device.is_compiled_with_cuda():
-            print("OCR_USE_GPU=true but paddlepaddle is CPU-only; falling back to CPU")
+            print(
+                "OCR_USE_GPU=true but installed package is CPU-only "
+                f"(paddle {getattr(paddle, '__version__', '?')}). "
+                "Run install_gpu_windows.bat to install paddlepaddle-gpu==2.6.2, "
+                "then restart. Falling back to CPU."
+            )
             return False
         # Place a tiny tensor to confirm a device is actually available
         paddle.set_device("gpu:0")
@@ -149,9 +154,9 @@ def get_ocr():
 
 
 def _render_pdf(path: str, dpi: int) -> List[np.ndarray]:
-    import fitz
+    import pymupdf
     images = []
-    with fitz.open(path) as doc:
+    with pymupdf.open(path) as doc:
         for pg in doc:
             pix = pg.get_pixmap(dpi=dpi)
             img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(

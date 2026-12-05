@@ -94,6 +94,7 @@ def health() -> dict:
     return {
         "status": "ok",
         "ocr_dpi": OCR_DPI,
+        "ocr_dpi_note": "PDF only; images use ocr_max_side",
         "ocr_max_side": OCR_MAX_SIDE,
         "cpu_threads": OCR_CPU_THREADS,
         "rec_batch_num": OCR_REC_BATCH_NUM,

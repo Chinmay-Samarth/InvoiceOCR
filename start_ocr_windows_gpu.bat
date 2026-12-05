@@ -1,7 +1,14 @@
 @echo off
 REM High-resource + GPU profile for the new Windows server
 REM Expect ~8-20s for a typical 1-page invoice after warm-up (vs ~51s CPU).
+REM REQUIRES: run install_gpu_windows.bat first (paddlepaddle-gpu, not CPU paddle).
 cd /d "%~dp0"
+
+REM OpenBLAS/Paddle on Windows: keep OMP at 1 (avoids the multi-thread warning)
+set OMP_NUM_THREADS=1
+set MKL_NUM_THREADS=1
+set OPENBLAS_NUM_THREADS=1
+set NUMEXPR_NUM_THREADS=1
 
 set OCR_LOW_MEMORY=false
 set OCR_FAST_MODE=false
@@ -12,7 +19,8 @@ set OCR_VERSION=PP-OCRv4
 set OCR_DPI=200
 set OCR_MAX_SIDE=2400
 set OCR_DET_LIMIT=1280
-set OCR_CPU_THREADS=4
+REM With GPU, keep cpu_threads=1; throughput comes from GPU + rec batch
+set OCR_CPU_THREADS=1
 set OCR_REC_BATCH_NUM=8
 set OCR_USE_ANGLE_CLS=false
 set OCR_MAX_PAGES=5

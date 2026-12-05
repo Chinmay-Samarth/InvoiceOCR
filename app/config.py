@@ -7,8 +7,42 @@ MKLDNN and many threads are what hard-crash the process (ECONNRESET / OOM).
 
 On a high-RAM / GPU Windows box set OCR_USE_GPU=true and raise
 OCR_CPU_THREADS / OCR_MAX_SIDE (see start_ocr_windows_gpu.bat).
+
+Values are read from (highest wins):
+1. Process environment (cmd `set`, PowerShell `$env:`, system env)
+2. Optional project-root `.env` file (loaded only for keys not already set)
+
+Note: OCR_DPI only affects PDF rendering. JPG/PNG uploads ignore DPI and
+use OCR_MAX_SIDE for downscale instead.
 """
 import os
+from pathlib import Path
+
+
+def _load_dotenv() -> None:
+    """Load KEY=VALUE lines from ../.env into os.environ if not already set."""
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        text = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if not key:
+            continue
+        # Do not override real process env (bat/set wins over .env)
+        if key not in os.environ:
+            os.environ[key] = val
+
+
+_load_dotenv()
 
 # Smaller image only. Stay on PP-OCRv4 — the mobile model drops table digits.
 OCR_LOW_MEMORY = os.getenv("OCR_LOW_MEMORY", "false").lower() in (
@@ -71,15 +105,19 @@ if OCR_FAST_MODE:
 
 
 def _pin_cpu_threads() -> None:
-    """Must run before Paddle is imported, or it grabs every core."""
-    n = str(OCR_CPU_THREADS)
+    """Must run before Paddle is imported, or it grabs every core.
+
+    Windows CPU wheels ship OpenBLAS, which does NOT support multi-threaded
+    OMP (Paddle prints the warning you saw). Always pin OpenMP/OpenBLAS to 1.
+    OCR_CPU_THREADS is still passed into PaddleOCR(cpu_threads=...) separately.
+    """
     for key in (
         "OMP_NUM_THREADS",
         "MKL_NUM_THREADS",
         "OPENBLAS_NUM_THREADS",
         "NUMEXPR_NUM_THREADS",
     ):
-        os.environ[key] = n
+        os.environ[key] = "1"
     os.environ["FLAGS_use_mkldnn"] = "1" if OCR_ENABLE_MKLDNN else "0"
     # Release tensors immediately so a small server does not accumulate RAM.
     os.environ.setdefault("FLAGS_eager_delete_tensor_gb", "0.0")
