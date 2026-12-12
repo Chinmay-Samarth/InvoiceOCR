@@ -314,14 +314,34 @@ def _clean_item_description(text: str) -> str:
       Your Ref. (DC) & QTY -4288(19.8)7GI05
       Your Ref. DC & (Qty) 998873 Trivalent ...
       OK PARTS / Passivation / Yellow / 7GI052
+      Leading HSN/SAC: 39202010 Strapping Roll → Strapping Roll
+      Glued HSN: 83059020Packing Clips → Packing Clips
+                  391910002 Inch Brown Tape → 2 Inch Brown Tape
     """
     t = (text or "").strip()
     if not t:
         return ""
+    # HSN/SAC codes belong in their own column — never in the item name.
+    t = re.sub(
+        r"(?i)^\s*(?:hsn|sac)(?:\s*/\s*(?:hsn|sac))?\s*[/:#-]?\s*",
+        "",
+        t,
+    )
+    # 8-digit tariff (also peels glued forms like 391910002 Inch → 2 Inch)
+    t = re.sub(r"^\s*\d{8}", "", t)
+    # 6-digit heading when not the start of a longer numeric code
+    t = re.sub(r"^\s*\d{6}(?=\D)", "", t)
+    t = t.lstrip(" .:;-|/\\")
+
     # leading serial: "1 ", "2|", "3.", or fused row index "1HOUSING"
-    # (do not strip sizes/codes like 2MM, 1F921)
+    # (do not strip sizes like 2 Inch, 2MM, 1F921)
     t = re.sub(r"^\s*\d{1,2}\s*[|.)\-:]\s*", "", t)
-    t = re.sub(r"^\s*\d{1,2}\s+", "", t)
+    t = re.sub(
+        r"^\s*\d{1,2}\s+(?!(?:inch|in\b|mm\b|cm\b|mtr|metres?|meters?|ft\b|\"))",
+        "",
+        t,
+        flags=re.IGNORECASE,
+    )
     t = re.sub(r"^\d(?=[A-Z][a-z]{2,})", "", t)  # 1Housing
     t = re.sub(r"^\d(?=[A-Z]{4,})", "", t)  # 1HOUSING
 
@@ -342,6 +362,9 @@ def _clean_item_description(text: str) -> str:
     t = re.sub(r"\s+\d{5,}\s*$", "", t)
 
     tokens = t.split()
+    # Drop standalone HSN/SAC tokens left at the front
+    while tokens and re.fullmatch(r"\d{6}|\d{8}", tokens[0]):
+        tokens.pop(0)
     while len(tokens) > 1 and _is_desc_junk_token(tokens[-1]):
         tokens.pop()
     return " ".join(tokens).strip(" .:;-|/\\")
@@ -1208,8 +1231,18 @@ def _extract_line_items_from_page(
             ):
                 total = round(qty * price, 2)
 
-        desc_text = " ".join(w.text for w in cells.get("description", [])).strip()
-        desc_text = _clean_item_description(desc_text)
+        desc_words = []
+        for w in cells.get("description", []):
+            # Pure HSN/SAC cells sometimes drift into the description band
+            if re.fullmatch(r"\d{4}|\d{6}|\d{8}", w.text.strip()):
+                continue
+            desc_words.append(w.text)
+        desc_text = _clean_item_description(" ".join(desc_words))
+        # Name often lands in the HSN column when OCR merges code + title
+        if not desc_text and cells.get("hsn"):
+            desc_text = _clean_item_description(
+                " ".join(w.text for w in cells["hsn"])
+            )
         # Short labels like "Handling Charges" can land in HSN column — recover text
         if not desc_text and (total or price):
             skip_cols = set()
@@ -1220,6 +1253,8 @@ def _extract_line_items_from_page(
             for w in ln.words:
                 col = band_of(w)
                 if col in skip_cols or col == "tax":
+                    continue
+                if re.fullmatch(r"\d{4}|\d{6}|\d{8}", w.text.strip()):
                     continue
                 if cell_numbers(w.text) and not re.search(r"[A-Za-z]{2,}", w.text):
                     continue
