@@ -117,7 +117,14 @@ def _gpu_usable() -> bool:
         paddle.zeros([1])
         return True
     except Exception as exc:
-        print(f"OCR_USE_GPU=true but GPU init failed ({exc}); falling back to CPU")
+        msg = str(exc)
+        hint = ""
+        if "cudnn" in msg.lower():
+            hint = (
+                " Install cuDNN 8 for CUDA 11.8 and put cudnn64_8.dll on PATH "
+                "(see check_gpu.bat). Ignore outdated CUDA-10.0 hints from Paddle."
+            )
+        print(f"OCR_USE_GPU=true but GPU init failed ({exc}); falling back to CPU.{hint}")
         return False
 
 

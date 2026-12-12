@@ -11,9 +11,11 @@ from typing import Dict, List, Optional, Tuple
 from .extractors import (
     DATE_RE,
     GSTIN_RE,
+    OWN_COMPANY_GSTIN,
     STATE_CODES,
     amounts_in,
     cell_numbers,
+    is_bad_supplier_name,
     parse_amount,
 )
 from .models import (
@@ -395,6 +397,9 @@ def _apply_gstin(result: InvoiceResult, blob: str) -> None:
     gstin = _first_gstin(blob)
     if not gstin:
         return
+    # Never keep Das CNC (buyer) GSTIN as the vendor identity
+    if gstin == OWN_COMPANY_GSTIN:
+        return
     result.supplier.gstin = gstin
     if len(gstin) >= 12 and not result.supplier.pan:
         result.supplier.pan = gstin[2:12]
@@ -428,8 +433,12 @@ def _header_name(lines: List[Line], skip: int = 0) -> str:
         t = ln.text.strip()
         if len(t) < 4:
             continue
-        if re.search(r"(?i)welcome\s+to\s+(.+)", t):
-            return re.search(r"(?i)welcome\s+to\s+(.+)", t).group(1).strip()
+        m = re.search(r"(?i)welcome\s+to\s+(.+)", t)
+        if m:
+            cand = m.group(1).strip()
+            if not is_bad_supplier_name(cand):
+                return cand
+            continue
         if re.fullmatch(r"[\d\W]+", t):
             continue
         if MARGIN_NOISE_RE.search(t):
@@ -437,7 +446,7 @@ def _header_name(lines: List[Line], skip: int = 0) -> str:
         if count < skip:
             count += 1
             continue
-        if re.search(r"[A-Za-z]{3,}", t):
+        if re.search(r"[A-Za-z]{3,}", t) and not is_bad_supplier_name(t):
             return t
     return ""
 
@@ -516,9 +525,11 @@ def _extract_fuel(pages: List[Page], result: InvoiceResult) -> None:
     for ln in lines[:12]:
         if re.search(r"(?i)petro\s*services|service\s*station", ln.text):
             cand = re.sub(r"(?i)^welcome\s*to\s*", "", ln.text).strip()
-            if len(cand) >= 6:
+            if len(cand) >= 6 and not is_bad_supplier_name(cand):
                 name = cand
                 break
+    if name and is_bad_supplier_name(name):
+        name = ""
     result.supplier.name = name
     # Address: next non-kv line after name
     for ln in lines[1:10]:
@@ -614,7 +625,10 @@ def _extract_restaurant(pages: List[Page], result: InvoiceResult) -> None:
     lines = _clean_lines(pages)
     blob = "\n".join(ln.text for ln in lines)
 
-    result.supplier.name = _header_name(lines)
+    name = _header_name(lines)
+    if name and is_bad_supplier_name(name):
+        name = ""
+    result.supplier.name = name
     # Address lines under name until GSTIN/Date/Bill
     addr_parts = []
     for ln in lines[1:10]:
@@ -623,7 +637,11 @@ def _extract_restaurant(pages: List[Page], result: InvoiceResult) -> None:
             r"(?i)\bgstin\b|\bdate\b|\bbill\s*no|\bparticulars\b", t
         ):
             break
-        if re.search(r"[A-Za-z]{3,}", t) and not re.match(r"(?i)^bill$", t):
+        if (
+            re.search(r"[A-Za-z]{3,}", t)
+            and not re.match(r"(?i)^bill$", t)
+            and not is_bad_supplier_name(t)
+        ):
             addr_parts.append(t)
     if addr_parts:
         result.supplier.current_address = ", ".join(addr_parts[:3])
@@ -1062,7 +1080,8 @@ def _extract_generic(pages: List[Page], result: InvoiceResult) -> None:
     lines = _clean_lines(pages)
     blob = "\n".join(ln.text for ln in lines)
     kv = _kv_map(lines)
-    result.supplier.name = _header_name(lines)
+    name = _header_name(lines)
+    result.supplier.name = "" if (name and is_bad_supplier_name(name)) else name
     _apply_gstin(result, blob + "\n" + _all_text(pages))
     result.invoice.number = (
         _find_kv(kv, "bill no", "receipt no", "txn id", "invoice") or ""

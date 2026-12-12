@@ -33,8 +33,12 @@ echo Reinstalling project deps ^(paddleocr stays 2.7.3^)...
 
 echo.
 echo Verifying GPU...
-"%PY%" -c "import paddle; print('paddle', paddle.__version__); print('cuda', paddle.device.is_compiled_with_cuda()); print('gpus', paddle.device.cuda.device_count() if paddle.device.is_compiled_with_cuda() else 0)"
+"%PY%" -c "import paddle; print('paddle', paddle.__version__); print('compiled_with_cuda', paddle.device.is_compiled_with_cuda()); print('gpus', paddle.device.cuda.device_count() if paddle.device.is_compiled_with_cuda() else 0)"
 
 echo.
-echo Done. Next: run start_ocr_windows_gpu.bat
+echo IMPORTANT: paddlepaddle-gpu also needs cuDNN 8 ^(cudnn64_8.dll^) for CUDA 11.8.
+echo If startup says cudnn64_8.dll error code 126, run check_gpu.bat and install cuDNN.
+echo Do NOT use CUDA 10.0 cuDNN — that message from Paddle is outdated.
+echo.
+echo Done. Next: check_gpu.bat  then  start_ocr_windows_gpu.bat
 pause

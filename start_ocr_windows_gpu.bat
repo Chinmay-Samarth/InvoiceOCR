@@ -16,9 +16,10 @@ set OCR_HIGH_RESOURCE=true
 set OCR_USE_GPU=true
 set OCR_ENABLE_MKLDNN=false
 set OCR_VERSION=PP-OCRv4
-set OCR_DPI=200
-set OCR_MAX_SIDE=2400
-set OCR_DET_LIMIT=1280
+REM Quality profile (GPU is live ~2s — raise resolution for digits/spaces)
+set OCR_DPI=250
+set OCR_MAX_SIDE=3200
+set OCR_DET_LIMIT=1600
 REM With GPU, keep cpu_threads=1; throughput comes from GPU + rec batch
 set OCR_CPU_THREADS=1
 set OCR_REC_BATCH_NUM=8

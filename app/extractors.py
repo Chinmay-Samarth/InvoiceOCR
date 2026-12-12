@@ -372,6 +372,51 @@ def _is_hexish(t: str) -> bool:
     return len(compact) >= 16 and re.fullmatch(r"[0-9a-f]+", compact) is not None
 
 
+def is_own_company_name(name: str) -> bool:
+    """True when OCR picked Das CNC (buyer) instead of the vendor."""
+    if not name:
+        return False
+    return bool(OWN_COMPANY_NAME_RE.search(name))
+
+
+def is_bad_supplier_name(name: str) -> bool:
+    """Reject buyer-self, addresses-as-names, and OCR gibberish."""
+    t = _clean_value(name or "")
+    if len(t) < 4:
+        return True
+    if is_own_company_name(t):
+        return True
+    if DOC_NOISE_RE.search(t) or _is_hexish(t):
+        return True
+    if SUPPLIER_NAME_SKIP_RE.search(t):
+        return True
+    if re.search(r"(?i)\b(?:billed\s*to|bill\s*to|ship(?:ped)?\s*to|consignee)\b", t):
+        return True
+    letters = [c for c in t if c.isalpha()]
+    if len(letters) < 5:
+        return True
+    # Address line without a company marker
+    if ADDRESS_FRAG_RE.search(t) and not COMPANY_HINT_RE.search(t):
+        return True
+    # Too many symbols / digits vs letters
+    alnum = sum(c.isalnum() for c in t)
+    if alnum and (len(t) - alnum) / len(t) > 0.45:
+        return True
+    # Gibberish: almost no vowels in a long letter run
+    vowels = sum(1 for c in letters if c.lower() in "aeiou")
+    if len(letters) >= 8 and vowels / len(letters) < 0.12:
+        return True
+    # Long unbroken consonant soup (OCR junk)
+    if re.search(r"(?i)[bcdfghjklmnpqrstvwxyz]{8,}", t.replace(" ", "")):
+        if not COMPANY_HINT_RE.search(t):
+            return True
+    # Mostly single-char tokens / broken OCR: "A B C X Y Z Co"
+    toks = [tok for tok in re.split(r"\s+", t) if tok]
+    if len(toks) >= 4 and sum(1 for tok in toks if len(re.sub(r"\W", "", tok)) <= 1) >= 3:
+        return True
+    return False
+
+
 def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
     page = pages[0]
     lines = page.lines
@@ -389,20 +434,38 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
     header_text = "\n".join(ln.text for ln in header_lines)
 
     # --- GSTIN: supplier GSTIN appears in the header, above the buyer block
+    # Never prefer Das CNC (buyer) GSTIN when another GSTIN is present.
+    def _pick_supplier_gstin(candidates: List[str]) -> str:
+        cleaned = [g.replace(" ", "").upper() for g in candidates if g]
+        others = [g for g in cleaned if g != OWN_COMPANY_GSTIN]
+        pool = others or cleaned
+        if not pool:
+            return ""
+        from collections import Counter
+        counts = Counter(pool)
+        singles = [g for g in pool if counts[g] == 1 and g != OWN_COMPANY_GSTIN]
+        if singles:
+            return singles[0]
+        for g in pool:
+            if g != OWN_COMPANY_GSTIN:
+                return g
+        return pool[0]
+
     all_gstins = GSTIN_RE.findall(body_text.upper())
     header_gstins = GSTIN_RE.findall(header_text.upper())
     if header_gstins:
-        sup.gstin = header_gstins[0]
+        sup.gstin = _pick_supplier_gstin(header_gstins)
     elif all_gstins:
-        # fall back: the buyer GSTIN usually repeats (billed-to + shipped-to);
-        # prefer a GSTIN that appears only once
-        from collections import Counter
-        counts = Counter(all_gstins)
-        singles = [g for g in all_gstins if counts[g] == 1]
-        sup.gstin = singles[0] if singles else all_gstins[0]
+        # fall back: the buyer GSTIN usually repeats (billed-to + shipped-to)
+        sup.gstin = _pick_supplier_gstin(all_gstins)
 
     # --- PAN: derived from GSTIN chars 3..12, or an explicit PAN label
     if sup.gstin:
+        if sup.gstin == OWN_COMPANY_GSTIN and len(set(all_gstins)) > 1:
+            # Prefer vendor GSTIN over our own
+            alt = _pick_supplier_gstin(all_gstins)
+            if alt:
+                sup.gstin = alt
         sup.pan = sup.gstin[2:12]
     else:
         for ln in lines:
@@ -412,7 +475,7 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
                     sup.pan = m.group(1)
                     break
 
-    # --- name: prefer a company-like line (PVT/LTD/...), skip address fragments
+    # --- name: prefer a company-like line (PVT/LTD/...), skip address / Das CNC / gibberish
     name_idx = None
     hinted = None
     fallback = None
@@ -432,7 +495,7 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
             continue
         cand = _clean_value(re.split(
             r"\bGSTIN\b|\bGST\b|\bInvoice\b", t, flags=re.IGNORECASE)[0])
-        if not cand:
+        if not cand or is_bad_supplier_name(cand):
             continue
         if ADDRESS_FRAG_RE.search(cand) and not COMPANY_HINT_RE.search(cand):
             continue
@@ -445,19 +508,25 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
         name_idx, sup.name = hinted
     elif fallback:
         name_idx, sup.name = fallback
+    if sup.name and is_bad_supplier_name(sup.name):
+        sup.name = ""
+        name_idx = None
 
     # GSTIN often sits below the name; if header cut was too aggressive, use page text
     if not sup.gstin:
         all_gstins = GSTIN_RE.findall(body_text.upper())
         if all_gstins:
-            from collections import Counter
-            counts = Counter(all_gstins)
-            singles = [g for g in all_gstins if counts[g] == 1]
-            sup.gstin = singles[0] if singles else all_gstins[0]
+            sup.gstin = _pick_supplier_gstin(all_gstins)
             if sup.gstin:
-                sup.pan = sup.gstin[2:12]
-                if sup.gstin[:2] in STATE_CODES:
-                    sup.billing_state = STATE_CODES[sup.gstin[:2]]
+                # Never keep only our GSTIN as "supplier" when others exist
+                if sup.gstin == OWN_COMPANY_GSTIN:
+                    others = [g for g in all_gstins if g.replace(" ", "").upper() != OWN_COMPANY_GSTIN]
+                    if others:
+                        sup.gstin = _pick_supplier_gstin(others)
+                if sup.gstin:
+                    sup.pan = sup.gstin[2:12]
+                    if sup.gstin[:2] in STATE_CODES:
+                        sup.billing_state = STATE_CODES[sup.gstin[:2]]
 
     # --- address: left-side header lines after the name, until label lines
     addr_parts: List[str] = []
@@ -482,15 +551,42 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
         not sup.name
         or re.search(r"\bIRN\b|Ack\s*No", sup.name, re.IGNORECASE)
         or sum(c.isalpha() for c in sup.name) < 5
+        or is_bad_supplier_name(sup.name)
     ):
         first = addr_parts[0]
-        if sum(c.isalpha() for c in first) >= 5 and not re.search(
-            r"^\d|no\.?\s*\d|gstin|fac\.|corporate|office|manufacturing",
-            first, re.IGNORECASE,
+        if (
+            sum(c.isalpha() for c in first) >= 5
+            and not is_bad_supplier_name(first)
+            and not re.search(
+                r"^\d|no\.?\s*\d|gstin|fac\.|corporate|office|manufacturing",
+                first, re.IGNORECASE,
+            )
         ):
+            for i, ln in enumerate(header_lines):
+                if _clean_value(_left_text(ln, page)) == first:
+                    name_idx = i
+                    break
             sup.name = first
             addr_parts = addr_parts[1:]
             address = ", ".join(addr_parts)
+    if sup.name and is_bad_supplier_name(sup.name):
+        # Leave empty rather than return Das CNC / gibberish — ERP memory can fill.
+        sup.name = ""
+    # Drop own-company GSTIN if it was the only pick (buyer misread as supplier)
+    if sup.gstin == OWN_COMPANY_GSTIN:
+        # Keep only if no alternative existed in document
+        others = [
+            g.replace(" ", "").upper()
+            for g in GSTIN_RE.findall(body_text.upper())
+            if g.replace(" ", "").upper() != OWN_COMPANY_GSTIN
+        ]
+        if others:
+            sup.gstin = others[0]
+            sup.pan = sup.gstin[2:12]
+        else:
+            # Alone = likely buyer-only page misparse; clear so review flags it
+            sup.gstin = ""
+            sup.pan = ""
     sup.current_address = address
     sup.billing_address = address
 
@@ -574,6 +670,14 @@ ADDRESS_FRAG_RE = re.compile(
     r"street|fac\.|factory|sipcot|peenya|industrial|park\b|colony|"
     r"bangalore|bengaluru|chennai|thane|\bpincode\b|\bpin\b",
     re.IGNORECASE,
+)
+
+# Buyer (Das CNC) must never be treated as the supplier on inbound purchase invoices.
+OWN_COMPANY_GSTIN = "29AADCD1594JIZC"
+OWN_COMPANY_NAME_RE = re.compile(
+    r"(?i)\bdas\s*c\s*n\s*c\b|\bdas\s*cnc\b|"
+    r"\bdas\s*cnc\s*(?:products?\s*)?(?:pvt|private)?\s*(?:ltd|limited)\b|"
+    r"\bdas\s*c\.?\s*n\.?\s*c\.?\b"
 )
 
 META_ROW_RE = re.compile(
