@@ -35,8 +35,14 @@ CELL_NUM_RE = re.compile(
     r")(?!\d)"
 )
 _UNIT_TAIL_RE = re.compile(
-    r"(?:kgs?|nos|pcs|units?|box(?:es)?|bundles?|mtr|qty|rs\.?|inr|%)\.?",
+    r"(?:kgs?|nos?|pcs?|units?|box(?:es)?|bundles?|rolls?|"
+    r"mtrs?|meters?|metres?|ltrs?|litres?|liters?|"
+    r"bags?|pkts?|packets?|sets?|tins?|ft|qty|rs\.?|inr|%)\.?\s*$",
     re.IGNORECASE,
+)
+# OCR often glues qty+unit with no space: 1.000ROLL, 6.000NOS
+_QTY_UNIT_GLUE_RE = re.compile(
+    r"^([\d,]+(?:\.\d+)?)\s*[A-Za-z%]{1,12}\.?$",
 )
 _GST_PERCENTS = (2.5, 5.0, 6.0, 9.0, 12.0, 14.0, 18.0, 28.0)
 DATE_RE = re.compile(
@@ -187,7 +193,15 @@ def _values_in_token(text: str, role: str) -> List[float]:
     if role == "qty":
         raw = _peel_hsn_prefix(raw)
     if not _token_is_pure_number(raw):
-        return []
+        if role != "qty":
+            return []
+        # Peel unknown glued units (ROLL, NOS, …) after the standard list fails.
+        m = _QTY_UNIT_GLUE_RE.match(raw.replace(" ", ""))
+        if not m:
+            return []
+        raw = m.group(1)
+        if not _token_is_pure_number(raw):
+            return []
     vals = cell_numbers(raw)
     if role == "qty" and len(vals) > 1:
         vals = [
@@ -984,7 +998,10 @@ def _column_bands(col_x: dict, page_width: float, tax_x: Optional[float]):
     for i, (name, x) in enumerate(ordered):
         left = 0.0 if i == 0 else (ordered[i - 1][1] + x) / 2.0
         right = page_width if i + 1 == len(ordered) else (x + ordered[i + 1][1]) / 2.0
-        if name == "amount" and tax_x is not None:
+        # Only clip when GST columns sit to the RIGHT of Amount. Layouts like
+        # Rate|Disc|SGST%|CGST%|Amount have tax headers left of Amount — clipping
+        # to that tax_x would delete the amount band entirely.
+        if name == "amount" and tax_x is not None and tax_x > x:
             right = min(right, tax_x - 4.0)
         if right > left:
             bands.append((name, left, right))
@@ -1013,18 +1030,20 @@ def _extract_line_items_from_page(
     """Parse item rows on one page using known column centers."""
 
     tax_x = _tax_zone_x(lines, start_idx)
-    # A header word that landed inside the GST columns is not the line amount.
-    if tax_x is not None and col_x.get("amount", 0) >= tax_x - 4:
-        col_x = {k: v for k, v in col_x.items() if k != "amount"}
+    # Drop a false "Amount" header only when it sits inside the tax block and is
+    # not the rightmost column. Layouts like Rate|Disc|SGST%|CGST%|Amount keep
+    # the trailing Amount as the line taxable value.
+    if tax_x is not None and "amount" in col_x:
+        amount_x = col_x["amount"]
+        rightmost = max(col_x.values())
+        if amount_x >= tax_x - 4 and amount_x < rightmost - 1:
+            col_x = {k: v for k, v in col_x.items() if k != "amount"}
     bands = _column_bands(col_x, page.width, tax_x)
 
     desc_x = col_x.get("description")
     leftmost = min(col_x.values()) if col_x else 0.0
 
     def band_of(w: Word) -> str:
-        # GST rate/amount columns sit to the right of the line amount.
-        if tax_x is not None and w.cx >= tax_x - 4:
-            return "tax"
         # Far-left block (bank details beside a charges table) is not the item name.
         if (
             desc_x is not None
@@ -1032,9 +1051,13 @@ def _extract_line_items_from_page(
             and w.cx < desc_x - 360
         ):
             return "other"
+        # Prefer explicit item columns over the tax-zone override so SGST%/CGST%
+        # headers left of Amount do not swallow the line amount / qty cells.
         for name, left, right in bands:
             if left <= w.cx < right:
                 return name
+        if tax_x is not None and w.cx >= tax_x - 4:
+            return "tax"
         return "description"
 
     max_gap = max(page.height * 0.08, 400.0)
@@ -1105,7 +1128,10 @@ def _extract_line_items_from_page(
             if len(rate_v) == 1:
                 price = rate_v[0]
             elif rate_v:
-                non_gst = [r for r in rate_v if not _is_gst_percent(r)]
+                # Disc% "0" often lands in the rate band — prefer a real price.
+                non_gst = [r for r in rate_v if not _is_gst_percent(r) and r > 0]
+                if not non_gst:
+                    non_gst = [r for r in rate_v if not _is_gst_percent(r)]
                 price = non_gst[0] if non_gst else rate_v[0]
 
             if len(amt_v) == 1:
@@ -1113,6 +1139,8 @@ def _extract_line_items_from_page(
             elif amt_v:
                 total = max(amt_v)
 
+            # Disc% zeros are not quantities.
+            qty_v = [q for q in qty_v if q > 0] or qty_v
             if qty_v:
                 if len(qty_v) == 1:
                     qty = qty_v[0]
