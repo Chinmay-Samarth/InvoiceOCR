@@ -1,0 +1,521 @@
+{
+  "ocr_cache_dir": "E:\\Chinmay_Projects\\VS Files\\Python Files\\InvoiceOCR\\.ocr_cache",
+  "eval_root": "E:\\Chinmay_Projects\\VS Files\\Python Files\\InvoiceOCR\\eval",
+  "invoice_count": 17,
+  "gold_count": 14,
+  "strict_perfect": 2,
+  "strict_pct": 14.3,
+  "erp_usable": 2,
+  "erp_usable_pct": 14.3,
+  "bucket_histogram": {
+    "line_econ": 11,
+    "totals": 10,
+    "supplier": 6,
+    "tax": 4,
+    "invoice_meta": 3,
+    "misclass": 2,
+    "ok": 2
+  },
+  "rows": [
+    {
+      "file": "Akash Aluminium Company.pdf",
+      "seconds": 0.14,
+      "pred_summary": {
+        "supplier": "AKASH ALUMINIUM COMPANY",
+        "gstin": "29ABCFA8433E1ZJ",
+        "invoice": "P/26-27/3432",
+        "total": 144432.0,
+        "lines": 1,
+        "needs_review": false,
+        "ocr_confidence": 0.95
+      },
+      "status": "no_gold"
+    },
+    {
+      "file": "arrkays bright steel.pdf",
+      "seconds": 0.12,
+      "pred_summary": {
+        "supplier": "ARKKAYS BRIGHT STEEL PVT.LTD.",
+        "gstin": "33ABECA6961A1Z1",
+        "invoice": "200001385",
+        "total": 164678.0,
+        "lines": 1,
+        "needs_review": false,
+        "ocr_confidence": 0.977
+      },
+      "status": "no_gold"
+    },
+    {
+      "file": "bharat electro chen.pdf",
+      "seconds": 0.05,
+      "pred_summary": {
+        "supplier": "BHARATH ELECTRO CHEM",
+        "gstin": "29BGKPP7132F1Z4",
+        "invoice": "K/2441/26-27",
+        "total": 34093.0,
+        "lines": 1,
+        "needs_review": true,
+        "ocr_confidence": 0.956
+      },
+      "status": "no_gold"
+    },
+    {
+      "file": "sampleinvoice10.pdf",
+      "seconds": 0.08,
+      "pred_summary": {
+        "supplier": "Omega Bright Steel & Components Pvt. Ltd",
+        "gstin": "33AABCO0293M1ZE",
+        "invoice": "522002483769",
+        "total": 179035.5,
+        "lines": 1,
+        "needs_review": false,
+        "ocr_confidence": 0.971
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": false,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": false,
+        "tax": true,
+        "total": false,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "supplier",
+        "totals",
+        "line_econ"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice11.pdf",
+      "seconds": 0.08,
+      "pred_summary": {
+        "supplier": "Omega Bright Steel & Components Pvt. Ltd",
+        "gstin": "33AABCO0293M1ZE",
+        "invoice": "522002483769",
+        "total": 179035.5,
+        "lines": 1,
+        "needs_review": false,
+        "ocr_confidence": 0.971
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": false,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": false,
+        "tax": true,
+        "total": false,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "supplier",
+        "totals",
+        "line_econ"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice12.pdf",
+      "seconds": 0.17,
+      "pred_summary": {
+        "supplier": "Das Industrial Corporation Tariff 1HT2A",
+        "gstin": "",
+        "invoice": "01-04-2026",
+        "total": 317770.87,
+        "lines": 7,
+        "needs_review": true,
+        "ocr_confidence": 0.973
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": false,
+        "supplier_name": false,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": false,
+        "tax": true,
+        "total": false,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "supplier",
+        "totals",
+        "line_econ"
+      ],
+      "needs_review": true
+    },
+    {
+      "file": "sampleinvoice13.pdf",
+      "seconds": 0.09,
+      "pred_summary": {
+        "supplier": "BALAMBIGA METAL FINISHERS",
+        "gstin": "29AIZPM4681L1Z3",
+        "invoice": "2026-27/10154",
+        "total": 11328.0,
+        "lines": 1,
+        "needs_review": false,
+        "ocr_confidence": 0.955
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": true,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": false,
+        "tax": false,
+        "total": true,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "totals",
+        "tax",
+        "line_econ"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice14.pdf",
+      "seconds": 0.1,
+      "pred_summary": {
+        "supplier": "Bonding & Sealing Solutions Bengaluru Karnataka 560105India",
+        "gstin": "29AADCM2099M1ZV",
+        "invoice": "3KA2627/412",
+        "total": 84878.0,
+        "lines": 4,
+        "needs_review": false,
+        "ocr_confidence": 0.971
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": false,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": false,
+        "tax": true,
+        "total": true,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "supplier",
+        "totals",
+        "line_econ"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice15.pdf",
+      "seconds": 0.16,
+      "pred_summary": {
+        "supplier": "ICON PRECISION",
+        "gstin": "29AHTPU1203D1Z9",
+        "invoice": "IP-009/26-27",
+        "total": 42244.0,
+        "lines": 5,
+        "needs_review": true,
+        "ocr_confidence": 0.973
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": true,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": true,
+        "tax": false,
+        "total": false,
+        "line_count": true,
+        "line_amounts": true
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "totals",
+        "tax"
+      ],
+      "needs_review": true
+    },
+    {
+      "file": "sampleinvoice16.pdf",
+      "seconds": 0.07,
+      "pred_summary": {
+        "supplier": "WB33F3425 Date & TimeIssue of Invoice:22/05/202617.03HRS. Words 76042930 CocorsAc",
+        "gstin": "",
+        "invoice": "",
+        "total": 398506.93,
+        "lines": 1,
+        "needs_review": true,
+        "ocr_confidence": 0.936
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": false,
+        "supplier_name": false,
+        "invoice_number": false,
+        "invoice_date": false,
+        "base": false,
+        "tax": true,
+        "total": false,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "supplier",
+        "invoice_meta",
+        "totals",
+        "line_econ",
+        "misclass"
+      ],
+      "needs_review": true
+    },
+    {
+      "file": "sampleinvoice17.pdf",
+      "seconds": 0.05,
+      "pred_summary": {
+        "supplier": "SN METAL FINISHERS",
+        "gstin": "29ADKFS6323H1ZQ",
+        "invoice": "764/26-27",
+        "total": 1123.0,
+        "lines": 2,
+        "needs_review": false,
+        "ocr_confidence": 0.953
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": true,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": true,
+        "tax": true,
+        "total": true,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "line_econ"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice4.pdf",
+      "seconds": 0.04,
+      "pred_summary": {
+        "supplier": "ANS QUALITY METROLOGY SERVICES LLP",
+        "gstin": "29ACIFA1230C1ZY",
+        "invoice": "081",
+        "total": 12083.2,
+        "lines": 3,
+        "needs_review": false,
+        "ocr_confidence": 0.969
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": true,
+        "invoice_number": false,
+        "invoice_date": true,
+        "base": true,
+        "tax": false,
+        "total": false,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "invoice_meta",
+        "totals",
+        "tax",
+        "line_econ"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice5.pdf",
+      "seconds": 0.04,
+      "pred_summary": {
+        "supplier": "ARKKAYS BRIGHT STEEL PVT.LTD.",
+        "gstin": "33ABECA6961A1Z1",
+        "invoice": "200001350",
+        "total": 341417.0,
+        "lines": 1,
+        "needs_review": false,
+        "ocr_confidence": 0.975
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": true,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": true,
+        "tax": true,
+        "total": true,
+        "line_count": true,
+        "line_amounts": true
+      },
+      "strict": true,
+      "erp_usable": true,
+      "buckets": [
+        "ok"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice6.pdf",
+      "seconds": 0.07,
+      "pred_summary": {
+        "supplier": "SOVATEC",
+        "gstin": "29AEFFS9940A1ZU",
+        "invoice": "SV-IN-26-27/0576",
+        "total": 4177.0,
+        "lines": 1,
+        "needs_review": false,
+        "ocr_confidence": 0.972
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": true,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": true,
+        "tax": false,
+        "total": false,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "totals",
+        "tax",
+        "line_econ"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice7.pdf",
+      "seconds": 0.06,
+      "pred_summary": {
+        "supplier": "HANUMAN METAL FINISHERS",
+        "gstin": "29ABBPN5374N1Z1",
+        "invoice": "1060/26-27",
+        "total": 3172.0,
+        "lines": 3,
+        "needs_review": false,
+        "ocr_confidence": 0.941
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": true,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": true,
+        "tax": true,
+        "total": true,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "line_econ"
+      ],
+      "needs_review": false
+    },
+    {
+      "file": "sampleinvoice8.pdf",
+      "seconds": 0.04,
+      "pred_summary": {
+        "supplier": "WB33F3425 502131002939 r's Name: SAFEXPRESS PRIVATE LIMITED Date & Time Issue of Invoice:22/05/202617.08HRS. Customer Pa",
+        "gstin": "29AADCD1594J1ZC",
+        "invoice": "",
+        "total": 87063.42,
+        "lines": 1,
+        "needs_review": true,
+        "ocr_confidence": 0.935
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": false,
+        "invoice_number": false,
+        "invoice_date": false,
+        "base": false,
+        "tax": true,
+        "total": false,
+        "line_count": false,
+        "line_amounts": false
+      },
+      "strict": false,
+      "erp_usable": false,
+      "buckets": [
+        "supplier",
+        "invoice_meta",
+        "totals",
+        "line_econ",
+        "misclass"
+      ],
+      "needs_review": true
+    },
+    {
+      "file": "sampleinvoice9.pdf",
+      "seconds": 0.05,
+      "pred_summary": {
+        "supplier": "CANARA STEEL CORPORATION",
+        "gstin": "29AAAFC8506F1ZL",
+        "invoice": "CB/794",
+        "total": 757.0,
+        "lines": 2,
+        "needs_review": false,
+        "ocr_confidence": 0.971
+      },
+      "status": "scored",
+      "fields": {
+        "supplier_gstin": true,
+        "supplier_name": false,
+        "invoice_number": true,
+        "invoice_date": true,
+        "base": true,
+        "tax": true,
+        "total": true,
+        "line_count": true,
+        "line_amounts": true
+      },
+      "strict": true,
+      "erp_usable": true,
+      "buckets": [
+        "ok"
+      ],
+      "needs_review": false
+    }
+  ]
+}

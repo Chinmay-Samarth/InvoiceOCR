@@ -16,9 +16,12 @@ from .config import (
     OCR_DET_LIMIT,
     OCR_DPI,
     OCR_ENABLE_MKLDNN,
+    OCR_HEADER_CROP_FRAC,
     OCR_MAX_PAGES,
     OCR_MAX_SIDE,
     OCR_REC_BATCH_NUM,
+    OCR_REGION_PASSES,
+    OCR_TOTALS_CROP_FRAC,
     OCR_USE_ANGLE_CLS,
     OCR_USE_GPU,
     OCR_VERSION,
@@ -268,16 +271,90 @@ def _group_lines(words: List[Word]) -> List[Line]:
     return lines
 
 
+def _ocr_numpy_to_words(ocr, img: np.ndarray) -> List[Word]:
+    result = ocr.ocr(img, cls=OCR_USE_ANGLE_CLS)
+    words: List[Word] = []
+    if result and result[0]:
+        for box, (text, conf) in result[0]:
+            xs = [p[0] for p in box]
+            ys = [p[1] for p in box]
+            text = (text or "").strip()
+            if not text:
+                continue
+            words.append(Word(
+                text=text, conf=float(conf),
+                x0=min(xs), y0=min(ys), x1=max(xs), y1=max(ys),
+            ))
+    return words
+
+
+def _word_key(w: Word) -> tuple:
+    return (
+        round(w.x0 / 8) * 8,
+        round(w.y0 / 8) * 8,
+        w.text.lower(),
+    )
+
+
+def _merge_words(base: List[Word], extra: List[Word]) -> List[Word]:
+    """Union of word boxes; keep higher-confidence duplicate."""
+    by_key = {_word_key(w): w for w in base}
+    for w in extra:
+        key = _word_key(w)
+        prev = by_key.get(key)
+        if prev is None or w.conf > prev.conf:
+            by_key[key] = w
+    return list(by_key.values())
+
+
+def _region_pass_words(
+    ocr,
+    img: np.ndarray,
+    header_frac: float,
+    totals_frac: float,
+) -> List[Word]:
+    """Re-OCR top header strip and bottom totals strip; remap to full-page coords."""
+    h, w = img.shape[:2]
+    extra: List[Word] = []
+    header_h = max(int(h * header_frac), 40)
+    totals_h = max(int(h * totals_frac), 40)
+
+    # Header crop (y offset 0)
+    head = img[0:header_h, :]
+    for word in _ocr_numpy_to_words(ocr, head):
+        extra.append(word)
+
+    # Totals crop (offset by y0)
+    y0 = max(h - totals_h, 0)
+    foot = img[y0:h, :]
+    for word in _ocr_numpy_to_words(ocr, foot):
+        extra.append(Word(
+            text=word.text,
+            conf=word.conf,
+            x0=word.x0,
+            y0=word.y0 + y0,
+            x1=word.x1,
+            y1=word.y1 + y0,
+        ))
+    return extra
+
+
 def ocr_file(
     path: str,
     dpi: Optional[int] = None,
     max_pages: Optional[int] = None,
     max_side: Optional[int] = None,
+    region_passes: Optional[bool] = None,
 ) -> List[Page]:
-    """Run OCR on a PDF or image and return structured pages."""
+    """Run OCR on a PDF or image and return structured pages.
+
+    When region_passes is True (or OCR_REGION_PASSES), also OCR header/totals
+    crops and merge words — helps hard scans without changing extractors.
+    """
     dpi = OCR_DPI if dpi is None else dpi
     max_pages = OCR_MAX_PAGES if max_pages is None else max_pages
     max_side = OCR_MAX_SIDE if max_side is None else max_side
+    do_regions = OCR_REGION_PASSES if region_passes is None else region_passes
 
     ocr = get_ocr()
     images = _load_images(path, dpi=dpi)
@@ -295,19 +372,18 @@ def ocr_file(
             else:
                 side = max_side
             img = _limit_image_size(img, side)
-            result = ocr.ocr(img, cls=OCR_USE_ANGLE_CLS)
-            words: List[Word] = []
-            if result and result[0]:
-                for box, (text, conf) in result[0]:
-                    xs = [p[0] for p in box]
-                    ys = [p[1] for p in box]
-                    text = text.strip()
-                    if not text:
-                        continue
-                    words.append(Word(
-                        text=text, conf=float(conf),
-                        x0=min(xs), y0=min(ys), x1=max(xs), y1=max(ys),
-                    ))
+            words = _ocr_numpy_to_words(ocr, img)
+            if do_regions and not thermal_like:
+                try:
+                    extra = _region_pass_words(
+                        ocr,
+                        img,
+                        OCR_HEADER_CROP_FRAC,
+                        OCR_TOTALS_CROP_FRAC,
+                    )
+                    words = _merge_words(words, extra)
+                except Exception as exc:
+                    print(f"OCR region pass skipped: {exc}")
             page = Page(
                 number=idx + 1,
                 width=img.shape[1],
@@ -316,7 +392,7 @@ def ocr_file(
                 lines=_group_lines(words),
             )
             pages.append(page)
-            del img, result
+            del img
     finally:
         images.clear()
         try:

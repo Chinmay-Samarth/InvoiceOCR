@@ -4,17 +4,19 @@ import os
 import pickle
 import sys
 import time
+from pathlib import Path
 
+from app.config import OCR_CACHE_DIR
 from app.extractors import extract_all
 from app.ocr_engine import ocr_file
 
-CACHE_DIR = ".ocr_cache"
+CACHE_DIR = Path(OCR_CACHE_DIR)
 
 
 def get_pages(path: str):
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    key = os.path.join(CACHE_DIR, os.path.basename(path) + ".pkl")
-    if os.path.exists(key):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    key = CACHE_DIR / (os.path.basename(path) + ".pkl")
+    if key.exists():
         with open(key, "rb") as f:
             return pickle.load(f)
     pages = ocr_file(path)
@@ -73,7 +75,7 @@ def main():
         for it in data["line_items"]:
             print(f"    - {it['description'][:60]}  qty={it['quantity']}  total={it['total']}")
 
-    out = os.path.join(CACHE_DIR, "batch_report.json")
+    out = str(CACHE_DIR / "batch_report.json")
     with open(out, "w", encoding="utf-8") as f:
         json.dump(
             [{"file": n, "seconds": round(d, 1), "issues": i, "data": data}

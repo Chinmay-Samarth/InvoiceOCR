@@ -1,0 +1,44 @@
+{
+  "source_file": "sampleinvoice7.pdf",
+  "supplier": {
+    "name": "HANUMAN METAL FINISHERS",
+    "gstin": "29ABBPN5374N1Z1"
+  },
+  "invoice": {
+    "number": "1060/26-27",
+    "date": "30/05/2026"
+  },
+  "totals": {
+    "base_amount": 2688.0,
+    "tax_amount": 483.84,
+    "round_off": 0,
+    "total_amount": 3172.0
+  },
+  "line_items": [
+    {
+      "description": "Labour Jobwork Services",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 0
+    },
+    {
+      "description": "1HOUSING 468 .: Your Ref. DC & (Qty) -4288(19.8) 7GI052",
+      "quantity": 19.8,
+      "unit_price": 35.0,
+      "total": 693.0
+    },
+    {
+      "description": "2|INLET UNION SCREW 020 . : Your Ref. DC & (Qty) :- 4335(25) GFos3",
+      "quantity": 25.0,
+      "unit_price": 35.0,
+      "total": 875.0
+    },
+    {
+      "description": "3HOUSING 488.Your Ref.DC&Qty -4358(32) G1054 3ES pu",
+      "quantity": 2416.0,
+      "unit_price": 35.0,
+      "total": 1120.0
+    }
+  ],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

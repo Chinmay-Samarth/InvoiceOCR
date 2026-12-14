@@ -1,0 +1,32 @@
+{
+  "source_file": "sampleinvoice6.pdf",
+  "supplier": {
+    "name": "SOVATEC",
+    "gstin": "29AEFFS9940A1ZU"
+  },
+  "invoice": {
+    "number": "SV-IN-26-27/0576",
+    "date": "29/05/2026"
+  },
+  "totals": {
+    "base_amount": 3540.0,
+    "tax_amount": 0,
+    "round_off": 0,
+    "total_amount": 0
+  },
+  "line_items": [
+    {
+      "description": "1F921BUFFER SLEEVE OK PARTS 7GIOHO",
+      "quantity": 2950.0,
+      "unit_price": 0,
+      "total": 18.0
+    },
+    {
+      "description": "Narration",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 3540.0
+    }
+  ],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

@@ -103,6 +103,55 @@ if OCR_FAST_MODE:
     OCR_MAX_SIDE = min(OCR_MAX_SIDE, 1280)
     OCR_USE_ANGLE_CLS = False
 
+# Durable eval/cache roots on the OCR server (no D: drive required).
+# Prefer INVOICEOCR_DATA_ROOT / C:\InvoiceOCRData when present; else repo-local.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _resolve_data_root():
+    raw = os.getenv("INVOICEOCR_DATA_ROOT", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    c_root = Path(r"C:\InvoiceOCRData")
+    d_root = Path(r"D:\InvoiceOCRData")
+    # start_*.bat sets OCR_USE_SERVER_DATA=true → always use C:\InvoiceOCRData
+    if os.getenv("OCR_USE_SERVER_DATA", "").lower() in ("1", "true", "yes"):
+        return c_root
+    if c_root.exists():
+        return c_root
+    if d_root.exists():
+        return d_root
+    return None
+
+
+_DATA_ROOT = _resolve_data_root()
+
+OCR_CACHE_DIR = Path(
+    os.getenv(
+        "OCR_CACHE_DIR",
+        str((_DATA_ROOT / "ocr_cache") if _DATA_ROOT else (_REPO_ROOT / ".ocr_cache")),
+    )
+).expanduser()
+EVAL_ROOT = Path(
+    os.getenv(
+        "EVAL_ROOT",
+        str((_DATA_ROOT / "eval") if _DATA_ROOT else (_REPO_ROOT / "eval")),
+    )
+).expanduser()
+
+# Save every /parse upload under EVAL_ROOT/invoices (and pickle under OCR_CACHE_DIR).
+OCR_AUTO_SAVE_INVOICES = os.getenv("OCR_AUTO_SAVE_INVOICES", "true").lower() in (
+    "1", "true", "yes",
+)
+
+# Second-pass header/totals crops (Phase 3). Off by default for speed;
+# enable on the GPU server when residual ocr_quality failures remain.
+OCR_REGION_PASSES = os.getenv("OCR_REGION_PASSES", "false").lower() in (
+    "1", "true", "yes",
+)
+OCR_HEADER_CROP_FRAC = float(os.getenv("OCR_HEADER_CROP_FRAC", "0.25"))
+OCR_TOTALS_CROP_FRAC = float(os.getenv("OCR_TOTALS_CROP_FRAC", "0.30"))
+
 
 def _pin_cpu_threads() -> None:
     """Must run before Paddle is imported, or it grabs every core.

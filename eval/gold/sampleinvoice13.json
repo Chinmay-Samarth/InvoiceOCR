@@ -1,0 +1,19 @@
+{
+  "source_file": "sampleinvoice13.pdf",
+  "supplier": {
+    "name": "BALAMBIGA METAL FINISHERS",
+    "gstin": "29AIZPM4681L1Z3"
+  },
+  "invoice": {
+    "number": "2026-27/10154",
+    "date": "30-May-2026"
+  },
+  "totals": {
+    "base_amount": 0,
+    "tax_amount": 0,
+    "round_off": 0,
+    "total_amount": 11328.0
+  },
+  "line_items": [],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

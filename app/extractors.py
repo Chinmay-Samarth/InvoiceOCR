@@ -7,6 +7,7 @@ The extractors are anchor/pattern based so they work across invoice layouts:
   against each other (base + tax = total) to reject OCR column-bleed values
 - line items use the item-table header to derive column x-ranges
 """
+import json
 import re
 from typing import List, Optional
 
@@ -770,8 +771,11 @@ def extract_bank(pages: List[Page], result: InvoiceResult) -> None:
 
 # ---------------------------------------------------------------- invoice
 
-INV_NUM_BLACKLIST = {"e-way", "eway", "bill", "dated", "date", "no", "and",
-                     "value", "way", "state", "code", "party", "gstin"}
+INV_NUM_BLACKLIST = {
+    "e-way", "eway", "bill", "dated", "date", "no", "and",
+    "value", "way", "state", "code", "party", "gstin",
+    "cash", "memo", "original", "duplicate", "tax", "invoice",
+}
 
 SUPPLIER_NAME_SKIP_RE = re.compile(
     r"^Ack\s*Date|E-Way\s*Bill|Bill\s*Date|Original|Duplicate|Recipient|"
@@ -846,7 +850,9 @@ def extract_invoice(pages: List[Page], result: InvoiceResult) -> None:
 
     # --- invoice number: value on the label line, else the word right below
     label_re = re.compile(
-        r"INVOICE\.?\s*No\.?|invoice\s*no\.?|invoice\s*#|inv\s*no\.?|bill\s*no\.?",
+        r"INVOICE\.?\s*No\.?|invoice\s*no\.?|invoice\s*#|inv\s*no\.?|"
+        r"bill\s*no\.?|cash\s*memo(?:\s*no\.?)?|\bcm\s*/?\s*no\.?|\bcm\s*#|"
+        r"doc(?:ument)?\s*no\.?|voucher\s*no\.?",
         re.IGNORECASE,
     )
 
@@ -1084,6 +1090,14 @@ def _is_table_end(ln: Line) -> bool:
     # Do not treat the item grid header (Qty|Rate|SGST%|CGST%|Amount) as the end.
     if _is_item_table_header_row(ln):
         return False
+    # HSN/SAC tax-summary tables (not the item grid) — stop before they become items
+    if re.search(
+        r"(?i)\bhsn\s*/?\s*sac\b.*\b(?:taxable|cgst|sgst|igst|rate|amount)\b|"
+        r"(?i)\b(?:taxable\s*value|taxable\s*amount)\b.*\b(?:cgst|sgst|igst)\b|"
+        r"(?i)^\s*hsn\s*/?\s*sac\s*$",
+        t,
+    ):
+        return True
     if re.search(
         r"grand\s*total|invoice\s*total|total\s*invoice|total\s*basic|"
         r"taxable\s*amount|taxable\s*value|taxable\s*amt|"
@@ -1348,6 +1362,49 @@ def _extract_line_items_from_page(
             ):
                 total = round(qty * price, 2)
 
+            # When qty*rate ≠ amount, try alternate assignments from numeric cells
+            # (Disc%/GST% noise often swaps roles).
+            if qty and price and total and not _close_money(qty * price, total):
+                pool = []
+                for v in qty_v + rate_v + amt_v:
+                    if v is None:
+                        continue
+                    if _is_gst_percent(v) and v <= 28:
+                        continue
+                    pool.append(v)
+                # Deduplicate while preserving order
+                seen = set()
+                nums = []
+                for v in pool:
+                    key = round(v, 4)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    nums.append(v)
+                best = None
+                best_err = abs(qty * price - total)
+                for i, q in enumerate(nums):
+                    if q <= 0 or q > 1_000_000:
+                        continue
+                    for j, r in enumerate(nums):
+                        if i == j or r <= 0:
+                            continue
+                        if _is_gst_percent(r) and r <= 28 and r != q:
+                            continue
+                        for k, a in enumerate(nums):
+                            if k in (i, j) or a <= 0:
+                                continue
+                            if _is_gst_percent(a) and a <= 28:
+                                continue
+                            err = abs(q * r - a)
+                            if err < best_err and (
+                                err <= max(1.0, 0.02 * a) or _close_money(q * r, a)
+                            ):
+                                best_err = err
+                                best = (q, r, a)
+                if best:
+                    qty, price, total = best
+
         desc_words = []
         for w in cells.get("description", []):
             # Pure HSN/SAC cells sometimes drift into the description band
@@ -1514,7 +1571,8 @@ def _is_tax_line_item_desc(desc: str) -> bool:
     if re.search(
         r"(?i)\b(?:cgst|sgst|igst|utgst|output\s*tax|output\s*gst|"
         r"total\s*tax|tax\s*amount|gst\s*amount|taxable\s*(?:amt|amount|value)|"
-        r"round\s*off|add\s*:?\s*(?:cgst|sgst|igst))\b",
+        r"round\s*off|add\s*:?\s*(?:cgst|sgst|igst)|"
+        r"hsn\s*/?\s*sac|sac\s*code)\b",
         t,
     ):
         return True
@@ -1524,6 +1582,9 @@ def _is_tax_line_item_desc(desc: str) -> bool:
         r"(?:gst|cgst|sgst|igst|utgst)?[\s]*",
         t,
     ):
+        return True
+    # Pure HSN/SAC code used as a fake line description (6–8 digit)
+    if re.fullmatch(r"\d{6,8}", t):
         return True
     return False
 
@@ -1561,8 +1622,16 @@ def _is_junk_line_item(it: LineItem) -> bool:
     return False
 
 
-def extract_line_items(pages: List[Page], result: InvoiceResult) -> None:
-    """Collect line items across all OCR pages (continuation tables reuse columns)."""
+def extract_line_items(
+    pages: List[Page],
+    result: InvoiceResult,
+    layout_col_x: Optional[dict] = None,
+) -> None:
+    """Collect line items across all OCR pages (continuation tables reuse columns).
+
+    layout_col_x: optional absolute x centers from supplier ocr_memory layout.
+    Used when the table header is missing or incomplete.
+    """
     if not pages:
         return
 
@@ -1576,12 +1645,23 @@ def extract_line_items(pages: List[Page], result: InvoiceResult) -> None:
         header, header_idx = _find_table_header(lines)
         if header is not None:
             col_x = {c: w.cx for c, w in header.items()}
+            # Merge missing roles from supplier layout memory
+            if layout_col_x:
+                for role, x in layout_col_x.items():
+                    if role not in col_x:
+                        col_x[role] = x
             start_idx = header_idx + 1
             last_header_idx = header_idx
             last_page_for_header = page
         elif col_x is not None and page_i > 0:
             # Continuation page with no repeated header — keep prior column map
             start_idx = 0
+        elif layout_col_x and page_i == 0:
+            # No header detected — fall back to remembered column map
+            col_x = dict(layout_col_x)
+            start_idx = 0
+            last_page_for_header = page
+            last_header_idx = 0
         else:
             continue
 
@@ -1615,6 +1695,18 @@ def extract_line_items(pages: List[Page], result: InvoiceResult) -> None:
 
     result.line_items = cleaned
 
+    # Persist column ratios for supplier layout memory (ERP learns on confirm)
+    if col_x and pages:
+        width = float(pages[0].width or 0)
+        if width > 0:
+            result.detected_layout = {
+                "columns": {
+                    str(role): round(float(x) / width, 4)
+                    for role, x in col_x.items()
+                    if width and float(x) >= 0
+                }
+            }
+
 
 # ---------------------------------------------------------------- totals & tax
 
@@ -1636,8 +1728,9 @@ BASE_ANCHORS = [
     r"total\s*taxable",
 ]
 TOTAL_ANCHORS = [
-    r"grand\s*total", r"bill\s*total", r"invoice\s*total",
-    r"total\s*invoice\s*value", r"total\s*amount(?!\s*before)",
+    r"grand\s*total", r"net\s*amount(?!\s*before)", r"bill\s*total",
+    r"invoice\s*total", r"total\s*invoice\s*value",
+    r"total\s*amount(?!\s*before)",
     r"net\s*amount\s*payable", r"amount\s*payable", r"amount\s*chargeable",
     r"current\s*bill\s*amount", r"net\s*payable",
 ]
@@ -2110,17 +2203,42 @@ def extract_totals_and_tax(pages: List[Page], result: InvoiceResult) -> None:
 
 # ---------------------------------------------------------------- pipeline
 
-def extract_all(pages: List[Page]) -> InvoiceResult:
+def extract_all(pages: List[Page], ocr_memory: Optional[dict] = None) -> InvoiceResult:
+    from .ocr_memory import apply_ocr_memory, layout_col_x_from_memory
+    from .validate import finalize_result
+
     result = InvoiceResult(document_type="paper_gst")
     if not pages:
         result.warnings.append("no pages found")
+        result.needs_review = True
         return result
+
+    layout_col_x = None
+    if ocr_memory and pages:
+        layout_col_x = layout_col_x_from_memory(ocr_memory, pages[0].width)
+
     extract_supplier(pages, result)
     extract_bank(pages, result)
     extract_invoice(pages, result)
-    extract_line_items(pages, result)
+    extract_line_items(pages, result, layout_col_x=layout_col_x)
     extract_totals_and_tax(pages, result)
     result.ocr_confidence = round(
         sum(p.mean_confidence() for p in pages) / len(pages), 3
     )
-    return result
+    if ocr_memory:
+        apply_ocr_memory(result, ocr_memory)
+    else:
+        # Offline eval seed: EVAL_ROOT/supplier_aliases.json (not production SoR)
+        try:
+            from pathlib import Path
+            from .config import EVAL_ROOT
+            alias_path = Path(EVAL_ROOT) / "supplier_aliases.json"
+            if alias_path.is_file() and result.supplier.gstin:
+                aliases = json.loads(alias_path.read_text(encoding="utf-8"))
+                entry = aliases.get(result.supplier.gstin.replace(" ", "").upper())
+                if isinstance(entry, dict) and entry.get("name"):
+                    if not (result.supplier.name or "").strip():
+                        result.supplier.name = str(entry["name"]).strip()
+        except Exception:
+            pass
+    return finalize_result(result)

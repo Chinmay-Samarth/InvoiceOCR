@@ -1,0 +1,19 @@
+{
+  "source_file": "sampleinvoice16.pdf",
+  "supplier": {
+    "name": "E-Way Bill Date : 22/5/2026 Vehice / Regn. No. : Tran porter's N",
+    "gstin": ""
+  },
+  "invoice": {
+    "number": "",
+    "date": "22/5/2026"
+  },
+  "totals": {
+    "base_amount": 8.5,
+    "tax_amount": 0,
+    "round_off": 0,
+    "total_amount": 0
+  },
+  "line_items": [],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

@@ -1,0 +1,26 @@
+{
+  "source_file": "sampleinvoice5.pdf",
+  "supplier": {
+    "name": "ARKKAYS BRIGHT STEEL PVT.LTD.",
+    "gstin": "33ABECA6961A1Z1"
+  },
+  "invoice": {
+    "number": "200001350",
+    "date": "22.05.2026"
+  },
+  "totals": {
+    "base_amount": 289336.32,
+    "tax_amount": 52080.54,
+    "round_off": 0,
+    "total_amount": 341417.0
+  },
+  "line_items": [
+    {
+      "description": "EN1AL 8.00MM A/F DR BAR/5107464080",
+      "quantity": 2944.0,
+      "unit_price": 98.28,
+      "total": 289336.32
+    }
+  ],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

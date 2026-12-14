@@ -1,0 +1,38 @@
+{
+  "source_file": "sampleinvoice11.pdf",
+  "supplier": {
+    "name": "Ack Date:11-May-26",
+    "gstin": "33AABCO0293M1ZE"
+  },
+  "invoice": {
+    "number": "522002483769",
+    "date": "11-May-26"
+  },
+  "totals": {
+    "base_amount": 358071.0,
+    "tax_amount": 27310.5,
+    "round_off": 0,
+    "total_amount": 385381.5
+  },
+  "line_items": [
+    {
+      "description": "1Free Cutting Bright Bars FG-CH.H.7215.10.00 EN1A L 19.00mm Hex Bundles-01 Part No -5107464 190 Applications-Bosch",
+      "quantity": 700.0,
+      "unit_price": 89.25,
+      "total": 151725.0
+    },
+    {
+      "description": "rod 210526",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 27310.5
+    },
+    {
+      "description": "",
+      "quantity": 1700.0,
+      "unit_price": 0,
+      "total": 179035.5
+    }
+  ],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

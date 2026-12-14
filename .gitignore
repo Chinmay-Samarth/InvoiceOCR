@@ -1,0 +1,7 @@
+.env
+.ocr_cache/
+__pycache__/
+*.pyc
+eval/invoices/
+eval/reports/latest_report.json
+*.pkl

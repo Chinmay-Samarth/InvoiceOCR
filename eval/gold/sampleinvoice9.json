@@ -1,0 +1,32 @@
+{
+  "source_file": "sampleinvoice9.pdf",
+  "supplier": {
+    "name": "Ack Date 27-May-26",
+    "gstin": "29AAAFC8506F1ZL"
+  },
+  "invoice": {
+    "number": "CB/794",
+    "date": "27-May-26"
+  },
+  "totals": {
+    "base_amount": 641.2,
+    "tax_amount": 115.42,
+    "round_off": 0,
+    "total_amount": 756.62
+  },
+  "line_items": [
+    {
+      "description": "MS BRIGHT BARS (721550) FLATS",
+      "quantity": 7.9,
+      "unit_price": 78.0,
+      "total": 616.2
+    },
+    {
+      "description": "",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 25.0
+    }
+  ],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

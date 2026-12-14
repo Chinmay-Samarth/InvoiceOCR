@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "InvoiceOCRGold",
+  "description": "Gold label for one invoice. Filename: <invoice_stem>.json next to eval/gold/.",
+  "type": "object",
+  "required": ["supplier", "invoice", "totals", "line_items"],
+  "properties": {
+    "source_file": {
+      "type": "string",
+      "description": "Original invoice filename under EVAL_ROOT/invoices/"
+    },
+    "supplier": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "gstin": { "type": "string" }
+      }
+    },
+    "invoice": {
+      "type": "object",
+      "properties": {
+        "number": { "type": "string" },
+        "date": { "type": "string" }
+      }
+    },
+    "totals": {
+      "type": "object",
+      "properties": {
+        "base_amount": { "type": "number" },
+        "tax_amount": { "type": "number" },
+        "round_off": { "type": "number" },
+        "total_amount": { "type": "number" }
+      }
+    },
+    "line_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "description": { "type": "string" },
+          "quantity": { "type": "number" },
+          "unit_price": { "type": "number" },
+          "total": { "type": "number" }
+        }
+      }
+    },
+    "notes": { "type": "string" }
+  }
+}

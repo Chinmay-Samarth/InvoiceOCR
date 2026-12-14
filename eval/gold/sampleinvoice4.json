@@ -1,0 +1,44 @@
+{
+  "source_file": "sampleinvoice4.pdf",
+  "supplier": {
+    "name": "ANS QUALITY METROLOGY SERVICES LLP",
+    "gstin": "29ACIFA1230C1ZY"
+  },
+  "invoice": {
+    "number": "",
+    "date": "25-05-2026"
+  },
+  "totals": {
+    "base_amount": 10240.0,
+    "tax_amount": 0,
+    "round_off": 0,
+    "total_amount": 0
+  },
+  "line_items": [
+    {
+      "description": "YOURDCNO:4297 DATE : 21-05-2026",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 0
+    },
+    {
+      "description": "THREAD RING GAUGE",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 1140.0
+    },
+    {
+      "description": "THREAD PLUG GAUGE",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 8800.0
+    },
+    {
+      "description": "PLAIN PLUG GAUGE",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 300.0
+    }
+  ],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

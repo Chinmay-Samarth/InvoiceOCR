@@ -1,0 +1,9 @@
+{
+  "_comment": "Offline seed for eval only. Production aliases live in Postgres suppliers.ocr_memory.",
+  "29ACIFA1230C1ZY": {
+    "name": "ANS QUALITY METROLOGY SERVICES LLP"
+  },
+  "33ABECA6961A1Z1": {
+    "name": "ARKKAYS BRIGHT STEEL PVT.LTD."
+  }
+}

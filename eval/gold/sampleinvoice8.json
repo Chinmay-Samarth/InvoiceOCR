@@ -1,0 +1,19 @@
+{
+  "source_file": "sampleinvoice8.pdf",
+  "supplier": {
+    "name": "E-Way Bill Date : 22/5/2026 y Bill No.861690221762 Vehick / Regn. No.: TRnpRters! Mode of Transport CGST/(nWord) Words",
+    "gstin": "29AADCD1594J1ZC"
+  },
+  "invoice": {
+    "number": "861690221762",
+    "date": "22/5/2026"
+  },
+  "totals": {
+    "base_amount": 15342.02,
+    "tax_amount": 0,
+    "round_off": 0,
+    "total_amount": 0
+  },
+  "line_items": [],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

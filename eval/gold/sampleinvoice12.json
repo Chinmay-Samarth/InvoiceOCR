@@ -1,0 +1,19 @@
+{
+  "source_file": "sampleinvoice12.pdf",
+  "supplier": {
+    "name": "Bangalore Electricity Supply Company Limited",
+    "gstin": ""
+  },
+  "invoice": {
+    "number": "01-04-2026",
+    "date": "01-04-2026"
+  },
+  "totals": {
+    "base_amount": 0,
+    "tax_amount": 0,
+    "round_off": 0,
+    "total_amount": 0
+  },
+  "line_items": [],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

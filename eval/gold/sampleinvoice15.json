@@ -1,0 +1,50 @@
+{
+  "source_file": "sampleinvoice15.pdf",
+  "supplier": {
+    "name": "ICON PRECISION",
+    "gstin": "29AHTPU1203D1Z9"
+  },
+  "invoice": {
+    "number": "IP-009/26-27",
+    "date": "18 May 2026"
+  },
+  "totals": {
+    "base_amount": 35800.0,
+    "tax_amount": 0,
+    "round_off": 0,
+    "total_amount": 0
+  },
+  "line_items": [
+    {
+      "description": "TTEL 1212 M2 T16",
+      "quantity": 10.0,
+      "unit_price": 1250.0,
+      "total": 12500.0
+    },
+    {
+      "description": "2MM GROOVING INSERT'S",
+      "quantity": 60.0,
+      "unit_price": 140.0,
+      "total": 8400.0
+    },
+    {
+      "description": "MTJNR1216K11",
+      "quantity": 5.0,
+      "unit_price": 1580.0,
+      "total": 7900.0
+    },
+    {
+      "description": "MT 11 CLAMP",
+      "quantity": 20.0,
+      "unit_price": 320.0,
+      "total": 6400.0
+    },
+    {
+      "description": "2mm SPECIAL INSERT'S R0.2",
+      "quantity": 0,
+      "unit_price": 0,
+      "total": 600.0
+    }
+  ],
+  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+}

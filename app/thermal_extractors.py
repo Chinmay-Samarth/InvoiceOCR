@@ -1124,4 +1124,5 @@ def extract_thermal(pages: List[Page], doc_type: str) -> InvoiceResult:
     )
     if not result.line_items and not result.totals.total_amount:
         result.warnings.append("thermal extract: few fields found — review recommended")
-    return result
+    from .validate import finalize_result
+    return finalize_result(result)

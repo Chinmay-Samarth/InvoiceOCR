@@ -39,6 +39,24 @@ INVOICE_OCR_HEALTH_URL=http://127.0.0.1:8080/health
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/health` | Liveness + GPU/resource flags |
-| POST | `/parse` | Parse invoice (multipart field: `document`) |
+| POST | `/parse` | Parse invoice (multipart field: `document`; optional `ocr_memory` JSON) |
 
 CPU defaults: PP-OCRv4, 150 DPI, 1600 px, 1 thread, `OCR_ENABLE_MKLDNN=false`, `OCR_USE_GPU=false`.
+
+## Accuracy eval + durable caches (server)
+
+Data lives on **`C:\InvoiceOCRData`** (no D: drive required). Start scripts create it and set:
+
+- `OCR_CACHE_DIR=C:\InvoiceOCRData\ocr_cache`
+- `EVAL_ROOT=C:\InvoiceOCRData\eval`
+- `OCR_AUTO_SAVE_INVOICES=true`
+
+Every successful `/parse` **auto-saves** the uploaded file under `C:\InvoiceOCRData\eval\invoices\` and a matching OCR pickle under `ocr_cache\` (timestamped name). `/health` reports `auto_save_dir`.
+
+Optional one-shot setup:
+
+```bat
+scripts\setup_invoiceocr_data.bat
+```
+
+Then label gold under `eval\gold\`, run `python eval_accuracy.py`, and backup `C:\InvoiceOCRData` weekly. Supplier learning stays in Postgres `suppliers.ocr_memory`.

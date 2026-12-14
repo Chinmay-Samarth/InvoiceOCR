@@ -61,3 +61,9 @@ class InvoiceResult(BaseModel):
     # Extraction metadata (useful for the ERP to decide on manual review)
     ocr_confidence: Optional[float] = None
     warnings: List[str] = []
+    # True when validators flag identity/totals/line economics for human review
+    needs_review: bool = False
+    # Optional supplier layout hints applied from ERP ocr_memory (echo for debug)
+    ocr_memory_applied: bool = False
+    # Detected column x-ratios (0–1) for ERP to persist into suppliers.ocr_memory.layout
+    detected_layout: Optional[dict] = None

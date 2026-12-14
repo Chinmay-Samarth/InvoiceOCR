@@ -26,6 +26,19 @@ set OCR_REC_BATCH_NUM=8
 set OCR_USE_ANGLE_CLS=false
 set OCR_MAX_PAGES=5
 
+REM Durable data on C: (no D: drive required). Creates folders on first start.
+set OCR_USE_SERVER_DATA=true
+set INVOICEOCR_DATA_ROOT=C:\InvoiceOCRData
+if not exist "%INVOICEOCR_DATA_ROOT%\ocr_cache" mkdir "%INVOICEOCR_DATA_ROOT%\ocr_cache"
+if not exist "%INVOICEOCR_DATA_ROOT%\eval\invoices" mkdir "%INVOICEOCR_DATA_ROOT%\eval\invoices"
+if not exist "%INVOICEOCR_DATA_ROOT%\eval\gold" mkdir "%INVOICEOCR_DATA_ROOT%\eval\gold"
+if not exist "%INVOICEOCR_DATA_ROOT%\eval\reports" mkdir "%INVOICEOCR_DATA_ROOT%\eval\reports"
+set OCR_CACHE_DIR=%INVOICEOCR_DATA_ROOT%\ocr_cache
+set EVAL_ROOT=%INVOICEOCR_DATA_ROOT%\eval
+set OCR_AUTO_SAVE_INVOICES=true
+REM Optional quality pass for hard scans (header + totals crops)
+if not defined OCR_REGION_PASSES set OCR_REGION_PASSES=true
+
 set PY=C:\Users\Admin\AppData\Local\Programs\Python\Python310\python.exe
 if not exist "%PY%" (
   for /f "delims=" %%i in ('py -3.10 -c "import sys; print(sys.executable)" 2^>nul') do set PY=%%i
