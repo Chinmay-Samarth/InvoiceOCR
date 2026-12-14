@@ -427,7 +427,9 @@ def _money(val: Optional[str]) -> float:
 
 
 def _header_name(lines: List[Line], skip: int = 0) -> str:
-    """First substantial alpha line after optional logo OCR noise."""
+    """Top letterhead name — thermal slips print the vendor at the top."""
+    from .extractors import _normalize_supplier_name
+
     count = 0
     for ln in lines[:12]:
         t = ln.text.strip()
@@ -435,8 +437,8 @@ def _header_name(lines: List[Line], skip: int = 0) -> str:
             continue
         m = re.search(r"(?i)welcome\s+to\s+(.+)", t)
         if m:
-            cand = m.group(1).strip()
-            if not is_bad_supplier_name(cand):
+            cand = _normalize_supplier_name(m.group(1))
+            if cand and not is_bad_supplier_name(cand):
                 return cand
             continue
         if re.fullmatch(r"[\d\W]+", t):
@@ -446,8 +448,9 @@ def _header_name(lines: List[Line], skip: int = 0) -> str:
         if count < skip:
             count += 1
             continue
-        if re.search(r"[A-Za-z]{3,}", t) and not is_bad_supplier_name(t):
-            return t
+        cand = _normalize_supplier_name(t)
+        if re.search(r"[A-Za-z]{3,}", cand) and not is_bad_supplier_name(cand):
+            return cand
     return ""
 
 

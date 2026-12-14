@@ -417,7 +417,7 @@ def is_own_company_name(name: str) -> bool:
 
 
 def is_bad_supplier_name(name: str) -> bool:
-    """Reject buyer-self, addresses-as-names, and OCR gibberish."""
+    """Reject buyer-self, addresses-as-names, contact lines, and OCR gibberish."""
     t = _clean_value(name or "")
     if len(t) < 4:
         return True
@@ -427,10 +427,25 @@ def is_bad_supplier_name(name: str) -> bool:
         return True
     if SUPPLIER_NAME_SKIP_RE.search(t):
         return True
+    if SUPPLIER_NAME_META_RE.search(t):
+        return True
     if re.search(r"(?i)\b(?:billed\s*to|bill\s*to|ship(?:ped)?\s*to|consignee)\b", t):
+        return True
+    # Contact / id lines mistaken for a company name
+    if re.search(
+        r"(?i)\b(?:gstin|gst\s*in|gst\s*no|uin\b|pan\b|cin\b|ifsc|"
+        r"phone|ph\.?|tel\b|fax|mobile|e-?mail|www\.|https?://|"
+        r"\birn\b|ack\s*no|state\s*code|cash\s*memo|"
+        r"product\s*description|particulars|hsn|sac)\b",
+        t,
+    ):
         return True
     letters = [c for c in t if c.isalpha()]
     if len(letters) < 5:
+        return True
+    digits = sum(c.isdigit() for c in t)
+    # Mostly numeric / id soup
+    if digits >= 8 and digits >= len(letters):
         return True
     # Address line without a company marker
     if ADDRESS_FRAG_RE.search(t) and not COMPANY_HINT_RE.search(t):
@@ -443,15 +458,68 @@ def is_bad_supplier_name(name: str) -> bool:
     vowels = sum(1 for c in letters if c.lower() in "aeiou")
     if len(letters) >= 8 and vowels / len(letters) < 0.12:
         return True
+    if len(letters) >= 6 and vowels / len(letters) < 0.08:
+        return True
     # Long unbroken consonant soup (OCR junk)
-    if re.search(r"(?i)[bcdfghjklmnpqrstvwxyz]{8,}", t.replace(" ", "")):
+    compact = re.sub(r"[^A-Za-z]", "", t)
+    if re.search(r"(?i)[bcdfghjklmnpqrstvwxyz]{7,}", compact):
         if not COMPANY_HINT_RE.search(t):
             return True
+    # Repeated same letter / keyboard mash
+    if re.search(r"(?i)([a-z])\1{3,}", compact):
+        return True
     # Mostly single-char tokens / broken OCR: "A B C X Y Z Co"
     toks = [tok for tok in re.split(r"\s+", t) if tok]
     if len(toks) >= 4 and sum(1 for tok in toks if len(re.sub(r"\W", "", tok)) <= 1) >= 3:
         return True
+    # Average token length too low → fragmented OCR
+    alpha_toks = [re.sub(r"\W", "", tok) for tok in toks if re.search(r"[A-Za-z]", tok)]
+    if len(alpha_toks) >= 3:
+        avg = sum(len(tok) for tok in alpha_toks) / len(alpha_toks)
+        if avg < 2.2:
+            return True
     return False
+
+
+def _normalize_supplier_name(name: str) -> str:
+    """Strip M/s / Messrs prefixes; keep the real trading name."""
+    t = _clean_value(name or "")
+    t = re.sub(r"(?i)^\s*(?:m/s\.?|m\.s\.?|messrs\.?|messers\.?)\s*", "", t)
+    return _clean_value(t)
+
+
+def _score_supplier_name_candidate(cand: str, ln: Line, page: Page) -> float:
+    """Higher = better. Supplier name is almost always top / top-left."""
+    if not cand or is_bad_supplier_name(cand):
+        return -1.0
+    score = 10.0
+    # Strong preference for the top band of the page
+    top_band = max(page.height * 0.28, 1.0)
+    if ln.cy <= top_band:
+        score += 50.0 * (1.0 - (ln.cy / top_band))
+    else:
+        score -= 30.0 + 40.0 * min(1.0, (ln.cy - top_band) / max(page.height * 0.2, 1.0))
+    # Prefer left half (logo/name block)
+    mid_x = None
+    if ln.words:
+        mid_x = sum(w.cx for w in ln.words) / len(ln.words)
+    if mid_x is not None:
+        left_band = max(page.width * 0.55, 1.0)
+        if mid_x <= left_band:
+            score += 18.0 * (1.0 - mid_x / left_band)
+        else:
+            score -= 20.0
+    if COMPANY_HINT_RE.search(cand):
+        score += 20.0
+    if re.search(r"(?i)\b(?:m/s|m\.s\.|messrs)\b", cand):
+        score += 8.0
+    # Mild length preference for real firm names
+    letters = sum(c.isalpha() for c in cand)
+    if 8 <= letters <= 48:
+        score += 6.0
+    elif letters > 60:
+        score -= 10.0
+    return score
 
 
 def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
@@ -512,40 +580,47 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
                     sup.pan = m.group(1)
                     break
 
-    # --- name: prefer a company-like line (PVT/LTD/...), skip address / Das CNC / gibberish
+    # --- name: always top / top-left trading name; never buyer / gibberish / meta
     name_idx = None
-    hinted = None
-    fallback = None
+    best: Optional[tuple] = None  # (score, idx, name)
+    # Hard cap: supplier letterhead is in the top band, not mid-page table headers
+    name_y_limit = min(first_buyer_y, page.height * 0.30)
     for i, ln in enumerate(header_lines):
-        t = _left_text(ln, page)
+        if ln.cy > name_y_limit:
+            break
+        # Prefer left column; if empty (rare full-width title), try slightly wider
+        t = _left_text(ln, page, frac=0.55)
+        if len(t) < 5:
+            t = _left_text(ln, page, frac=0.70)
         if len(t) < 5 or DOC_NOISE_RE.search(t) or _is_hexish(t):
             continue
         if re.search(r"\bIRN\b|Ack\s*No", t, re.IGNORECASE):
             continue
-        if SUPPLIER_NAME_SKIP_RE.search(t):
+        if SUPPLIER_NAME_SKIP_RE.search(t) or SUPPLIER_NAME_META_RE.search(t):
             continue
         if re.fullmatch(r"[\d\s/|.,-]+", t):
             continue
-        if PHONE_RE.search(t) and sum(c.isalpha() for c in t) < 8:
+        if PHONE_RE.search(t) and sum(c.isalpha() for c in t) < 12:
             continue
         if sum(c.isalpha() for c in t) < 5:
             continue
         cand = _clean_value(re.split(
-            r"\bGSTIN\b|\bGST\b|\bInvoice\b", t, flags=re.IGNORECASE)[0])
+            r"\bGSTIN\b|\bGST\b|\bInvoice\b|\bIRN\b|\bACK\b",
+            t, flags=re.IGNORECASE)[0])
+        cand = _normalize_supplier_name(cand)
         if not cand or is_bad_supplier_name(cand):
             continue
         if ADDRESS_FRAG_RE.search(cand) and not COMPANY_HINT_RE.search(cand):
             continue
-        if COMPANY_HINT_RE.search(cand) and hinted is None:
-            hinted = (i, cand)
-            break
-        if fallback is None:
-            fallback = (i, cand)
-    if hinted:
-        name_idx, sup.name = hinted
-    elif fallback:
-        name_idx, sup.name = fallback
+        score = _score_supplier_name_candidate(cand, ln, page)
+        if score < 0:
+            continue
+        if best is None or score > best[0]:
+            best = (score, i, cand)
+    if best:
+        _, name_idx, sup.name = best
     if sup.name and is_bad_supplier_name(sup.name):
+        # Empty is better than a wrong default — ERP / OCR memory can fill later
         sup.name = ""
         name_idx = None
 
@@ -587,27 +662,34 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
     if addr_parts and (
         not sup.name
         or re.search(r"\bIRN\b|Ack\s*No", sup.name, re.IGNORECASE)
-        or sum(c.isalpha() for c in sup.name) < 5
+        or sum(c.isalpha() for c in (sup.name or "")) < 5
         or is_bad_supplier_name(sup.name)
     ):
-        first = addr_parts[0]
+        first = _normalize_supplier_name(addr_parts[0])
+        promo_idx = None
+        for i, ln in enumerate(header_lines):
+            if _clean_value(_left_text(ln, page)) == addr_parts[0]:
+                promo_idx = i
+                break
         if (
-            sum(c.isalpha() for c in first) >= 5
+            promo_idx is not None
+            and header_lines[promo_idx].cy <= page.height * 0.22
+            and sum(c.isalpha() for c in first) >= 5
             and not is_bad_supplier_name(first)
+            and _score_supplier_name_candidate(first, header_lines[promo_idx], page) >= 0
             and not re.search(
                 r"^\d|no\.?\s*\d|gstin|fac\.|corporate|office|manufacturing",
                 first, re.IGNORECASE,
             )
         ):
-            for i, ln in enumerate(header_lines):
-                if _clean_value(_left_text(ln, page)) == first:
-                    name_idx = i
-                    break
+            name_idx = promo_idx
             sup.name = first
             addr_parts = addr_parts[1:]
             address = ", ".join(addr_parts)
+    if sup.name:
+        sup.name = _normalize_supplier_name(sup.name)
     if sup.name and is_bad_supplier_name(sup.name):
-        # Leave empty rather than return Das CNC / gibberish — ERP memory can fill.
+        # Leave empty rather than return Das CNC / gibberish / meta defaults
         sup.name = ""
     # Drop own-company GSTIN if it was the only pick (buyer misread as supplier)
     if sup.gstin == OWN_COMPANY_GSTIN:
@@ -693,13 +775,24 @@ INV_NUM_BLACKLIST = {"e-way", "eway", "bill", "dated", "date", "no", "and",
 
 SUPPLIER_NAME_SKIP_RE = re.compile(
     r"^Ack\s*Date|E-Way\s*Bill|Bill\s*Date|Original|Duplicate|Recipient|"
-    r"phone|tel\b|mobile|email|website|state\s*code",
+    r"phone|tel\b|mobile|e-?mail|website|state\s*code|\bwww\.|\bfax\b",
     re.IGNORECASE,
+)
+# Lines that are never a trading name even if they contain letters
+SUPPLIER_NAME_META_RE = re.compile(
+    r"(?i)^(?:gstin|gst\s*in|gst\s*no|uin|pan|cin|state|ph\.?|tel|fax|"
+    r"irn|ack|invoice|tax\s*invoice|cash\s*memo|e-?invoice|"
+    r"hsn|sac|sr\.?\s*no|product\s*description|particulars)\b"
 )
 COMPANY_HINT_RE = re.compile(
     r"pvt|ltd|limited|llp|llc|\binc\b|company|enterprises|works|"
     r"industries|metals|aluminium|steel|finisher|precision|services|"
-    r"traders|corporation|\bco\b",
+    r"traders|corporation|\bco\b|packages?|packaging|packing|"
+    r"agenc(?:y|ies)|stores|solutions|systems|technologies|"
+    r"engineering|motors?|tools|plastics?|polymers?|chemicals?|"
+    r"petroleum|fuels?|hardware|electricals?|logistics|transport|"
+    r"associates|bros|brothers|\bsons\b|emporium|mart|cafe|hotel|"
+    r"restaurant|automobiles?|components?|products?|manufactur",
     re.IGNORECASE,
 )
 ADDRESS_FRAG_RE = re.compile(
@@ -974,16 +1067,33 @@ def _match_header(ln: Line) -> Optional[dict]:
     return _match_header_words(ln.words)
 
 
+def _is_item_table_header_row(ln: Line) -> bool:
+    """True for the goods table header (may list SGST/CGST as column titles)."""
+    t = ln.text
+    has_item_cols = bool(re.search(
+        r"(?i)description|particulars|product\s*name|\bqty\b|quantity|\brate\b",
+        t,
+    ))
+    has_tax_cols = bool(re.search(r"(?i)\b(?:cgst|sgst|igst|utgst)\b", t))
+    return has_item_cols and (has_tax_cols or bool(re.search(r"(?i)\bamount\b|\bhsn\b|\bsac\b", t)))
+
+
 def _is_table_end(ln: Line) -> bool:
     """True when the line-item table ends (summary / tax section begins)."""
     t = ln.text
+    # Do not treat the item grid header (Qty|Rate|SGST%|CGST%|Amount) as the end.
+    if _is_item_table_header_row(ln):
+        return False
     if re.search(
         r"grand\s*total|invoice\s*total|total\s*invoice|total\s*basic|"
-        r"taxable\s*amount|taxable\s*value|"
+        r"taxable\s*amount|taxable\s*value|taxable\s*amt|"
         r"amount\s*chargeable|amount\s*before\s*tax|net\s*payable|"
-        r"current\s*bill\s*amount|"
+        r"current\s*bill\s*amount|net\s*amount|"
         r"output\s*(cgst|sgst|igst|utgst|tax)|"
-        r"\bcgst\b|\bsgst\b|\bigst\b|"
+        r"total\s*(?:cgst|sgst|igst|utgst|tax|gst)|"
+        r"add\s*:?\s*(?:cgst|sgst|igst|utgst)|"
+        r"\b(?:cgst|sgst|igst|utgst)\b|"
+        r"gst\s*%|hsn\s*/?\s*sac.*taxable|"
         r"\brcm\b|in\s*words?|declaration|precaution|precation|"
         r"terms\s*(?:and|&)\s*conditions",
         t, re.IGNORECASE,
@@ -1003,13 +1113,19 @@ def _is_table_end(ln: Line) -> bool:
 
 
 _TAX_ROW_RE = re.compile(
-    r"output\s*(igst|cgst|sgst|utgst)|"
-    r"\b(igst|cgst|sgst|utgst)\s*@?\s*\d|"
-    r"tax\s*amount|round\s*off",
+    r"output\s*(?:igst|cgst|sgst|utgst|tax)|"
+    r"add\s*:?\s*(?:igst|cgst|sgst|utgst)|"
+    r"\b(?:igst|cgst|sgst|utgst)\b|"
+    r"total\s*(?:tax|gst)|"
+    r"tax\s*amount|gst\s*amount|"
+    r"round\s*off|"
+    r"taxable\s*(?:amt|amount|value)|"
+    r"\d+(?:\.\d+)?\s*%\s*(?:of\b|cgst|sgst|igst|utgst|gst)",
     re.IGNORECASE,
 )
 _SUBTOTAL_ROW_RE = re.compile(
-    r"^(?:basic\s*amount|sub\s*total|taxable\s*(?:amount|value))\b",
+    r"^(?:basic\s*amount|sub\s*total|taxable\s*(?:amount|value)|"
+    r"total\s*quantity|total\s*qty)\b",
     re.IGNORECASE,
 )
 
@@ -1093,16 +1209,17 @@ def _extract_line_items_from_page(
             break
         if prev_y is not None and ln.cy - prev_y > max_gap:
             break
+        if _is_item_table_header_row(ln):
+            continue
         if _SUBTOTAL_ROW_RE.search(ln.text.strip()):
             continue
+        # Tax / GST summary rows belong in tax_lines — never in line_items.
         if _TAX_ROW_RE.search(ln.text) and not re.search(
-            r"description|particulars|goods", ln.text, re.IGNORECASE
+            r"(?i)(?:description|particulars|product\s*name).{0,30}"
+            r"(?:qty|quantity|rate|amount)",
+            ln.text,
         ):
-            # "OUTPUT IGST @ 18%  27,310.50" is a tax row, not an item.
-            # Stop if the tax section has started; otherwise just skip the row.
-            if re.search(r"output|cgst|sgst|igst", ln.text, re.IGNORECASE):
-                break
-            continue
+            break
         # skip handwriting / stamp noise (low recognition confidence)
         confs = [w.conf for w in ln.words]
         if confs and sum(confs) / len(confs) < 0.6:
@@ -1389,11 +1506,35 @@ def _extract_charge_items_from_lines(lines: List[Line]) -> List[LineItem]:
     return out
 
 
+def _is_tax_line_item_desc(desc: str) -> bool:
+    """True when a parsed 'item' is really a GST/tax summary row."""
+    t = (desc or "").strip()
+    if not t:
+        return False
+    if re.search(
+        r"(?i)\b(?:cgst|sgst|igst|utgst|output\s*tax|output\s*gst|"
+        r"total\s*tax|tax\s*amount|gst\s*amount|taxable\s*(?:amt|amount|value)|"
+        r"round\s*off|add\s*:?\s*(?:cgst|sgst|igst))\b",
+        t,
+    ):
+        return True
+    # Bare rate rows: "CGST @ 9%", "9% GST", "GST 18%"
+    if re.fullmatch(
+        r"(?i)[\s]*(?:gst|cgst|sgst|igst|utgst)?\s*@?\s*\d{1,2}(?:\.\d+)?\s*%?\s*"
+        r"(?:gst|cgst|sgst|igst|utgst)?[\s]*",
+        t,
+    ):
+        return True
+    return False
+
+
 def _is_junk_line_item(it: LineItem) -> bool:
     desc = (it.description or "").strip()
     if not desc and not it.total:
         return True
-    if re.search(r"\b(CGST|SGST|IGST|OUTPUT|TOTAL)\b", desc, re.IGNORECASE):
+    if _is_tax_line_item_desc(desc):
+        return True
+    if re.search(r"\b(CGST|SGST|IGST|UTGST|OUTPUT|TOTAL)\b", desc, re.IGNORECASE):
         return True
     if META_ROW_RE.search(desc):
         return True
