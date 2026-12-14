@@ -194,13 +194,13 @@ def _values_in_token(text: str, role: str) -> List[float]:
     if role == "qty":
         raw = _peel_hsn_prefix(raw)
     if not _token_is_pure_number(raw):
-        if role != "qty":
+        # Peel glued units: 5.000KGS, 175.00KGS (Tally OCR often sticks "per" onto rate)
+        compact = raw.replace(" ", "")
+        m = _QTY_UNIT_GLUE_RE.match(compact)
+        if m:
+            raw = m.group(1)
+        else:
             return []
-        # Peel unknown glued units (ROLL, NOS, …) after the standard list fails.
-        m = _QTY_UNIT_GLUE_RE.match(raw.replace(" ", ""))
-        if not m:
-            return []
-        raw = m.group(1)
         if not _token_is_pure_number(raw):
             return []
     vals = cell_numbers(raw)
@@ -418,11 +418,16 @@ def is_own_company_name(name: str) -> bool:
 
 
 def is_bad_supplier_name(name: str) -> bool:
-    """Reject buyer-self, addresses-as-names, contact lines, and OCR gibberish."""
+    """Reject buyer-self, emails, addresses-as-names, contact lines, OCR junk."""
     t = _clean_value(name or "")
     if len(t) < 4:
         return True
     if is_own_company_name(t):
+        return True
+    # Emails / URLs are never a trading name (common Tally header mistake)
+    if EMAIL_RE.search(t) or "@" in t:
+        return True
+    if re.search(r"(?i)\bwww\.|https?://", t):
         return True
     if DOC_NOISE_RE.search(t) or _is_hexish(t):
         return True
@@ -440,6 +445,9 @@ def is_bad_supplier_name(name: str) -> bool:
         r"product\s*description|particulars|hsn|sac)\b",
         t,
     ):
+        return True
+    # Local-part-looking token with digits + domain-ish (OCR email without @)
+    if re.fullmatch(r"(?i)[a-z0-9._%+-]{6,}(?:\.com|\.in|\.net|\.org)\b", t):
         return True
     letters = [c for c in t if c.isalpha()]
     if len(letters) < 5:
@@ -483,9 +491,21 @@ def is_bad_supplier_name(name: str) -> bool:
 
 
 def _normalize_supplier_name(name: str) -> str:
-    """Strip M/s / Messrs prefixes; keep the real trading name."""
+    """Strip M/s / Messrs prefixes and trailing FY tags; keep trading name."""
     t = _clean_value(name or "")
     t = re.sub(r"(?i)^\s*(?:m/s\.?|m\.s\.?|messrs\.?|messers\.?)\s*", "", t)
+    # Strip emails / phones glued onto the name line
+    t = EMAIL_RE.sub(" ", t)
+    t = re.sub(
+        r"(?i)\b(?:invoice\s*no\.?|dated|delivery\s*note|mode[/ ]*terms|"
+        r"reference\s*no\.?|buyer's?\s*order|dispatch).*$",
+        " ",
+        t,
+    )
+    # Fiscal-year letterhead: "SR ENTERPRISES (2026-27)" → "SR ENTERPRISES"
+    # (OCR often drops the closing paren: "ENTERPRISES(2026-27")
+    t = re.sub(r"\(\s*\d{2,4}\s*[-–/]\s*\d{2,4}\s*\)?", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -|,;:")
     return _clean_value(t)
 
 
@@ -500,10 +520,15 @@ def _score_supplier_name_candidate(cand: str, ln: Line, page: Page) -> float:
         score += 50.0 * (1.0 - (ln.cy / top_band))
     else:
         score -= 30.0 + 40.0 * min(1.0, (ln.cy - top_band) / max(page.height * 0.2, 1.0))
-    # Prefer left half (logo/name block)
+    # Prefer left column only — ignore right-side "Invoice No / Dated" words
+    # that inflate mid_x on Tally letterheads and lose to the email line.
+    left_cut = page.width * 0.50
+    left_words = [w for w in (ln.words or []) if w.cx <= left_cut]
     mid_x = None
-    if ln.words:
-        mid_x = sum(w.cx for w in ln.words) / len(ln.words)
+    if left_words:
+        mid_x = sum(w.cx for w in left_words) / len(left_words)
+    elif ln.words:
+        mid_x = min(w.cx for w in ln.words)
     if mid_x is not None:
         left_band = max(page.width * 0.55, 1.0)
         if mid_x <= left_band:
@@ -514,12 +539,18 @@ def _score_supplier_name_candidate(cand: str, ln: Line, page: Page) -> float:
         score += 20.0
     if re.search(r"(?i)\b(?:m/s|m\.s\.|messrs)\b", cand):
         score += 8.0
+    # Contact lines sit below letterhead — soft penalty even when not hard-rejected
+    if re.search(r"(?i)@|\.com\b|\.in\b|phone|mobile|tel\b", cand):
+        score -= 80.0
     # Mild length preference for real firm names
     letters = sum(c.isalpha() for c in cand)
     if 8 <= letters <= 48:
         score += 6.0
     elif letters > 60:
         score -= 10.0
+    # Very top-left letterhead boost (classic Tally: name then address then email)
+    if ln.cy <= page.height * 0.20 and mid_x is not None and mid_x <= page.width * 0.45:
+        score += 15.0
     return score
 
 
@@ -543,45 +574,61 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
     # Never prefer Das CNC (buyer) GSTIN when another GSTIN is present.
     def _pick_supplier_gstin(candidates: List[str]) -> str:
         cleaned = [g.replace(" ", "").upper() for g in candidates if g]
-        others = [g for g in cleaned if g != OWN_COMPANY_GSTIN]
-        pool = others or cleaned
+        others = [g for g in cleaned if not is_own_company_gstin(g)]
+        pool = others  # never fall back to our own GSTIN as "supplier"
         if not pool:
             return ""
         from collections import Counter
         counts = Counter(pool)
-        singles = [g for g in pool if counts[g] == 1 and g != OWN_COMPANY_GSTIN]
+        singles = [g for g in pool if counts[g] == 1]
         if singles:
             return singles[0]
-        for g in pool:
-            if g != OWN_COMPANY_GSTIN:
-                return g
         return pool[0]
 
+    # Collect GSTINs only from the supplier zone (above buyer). Buyer-block
+    # GSTINs are almost always Das CNC on inbound purchase invoices.
+    supplier_zone_gstins: List[str] = []
+    for ln in lines:
+        if ln.cy >= first_buyer_y:
+            break
+        supplier_zone_gstins.extend(GSTIN_RE.findall(ln.text.upper()))
     all_gstins = GSTIN_RE.findall(body_text.upper())
     header_gstins = GSTIN_RE.findall(header_text.upper())
-    if header_gstins:
-        sup.gstin = _pick_supplier_gstin(header_gstins)
-    elif all_gstins:
-        # fall back: the buyer GSTIN usually repeats (billed-to + shipped-to)
-        sup.gstin = _pick_supplier_gstin(all_gstins)
+    zone = supplier_zone_gstins or header_gstins
+    if zone:
+        sup.gstin = _pick_supplier_gstin(zone)
+    else:
+        # Do NOT fall back to a GSTIN that only appears under Buyer / Bill to
+        buyer_zone = []
+        for ln in lines:
+            if ln.cy < first_buyer_y:
+                continue
+            buyer_zone.extend(GSTIN_RE.findall(ln.text.upper()))
+        non_buyer = [
+            g for g in all_gstins
+            if g.replace(" ", "").upper() not in {
+                x.replace(" ", "").upper() for x in buyer_zone
+            }
+        ]
+        if non_buyer:
+            sup.gstin = _pick_supplier_gstin(non_buyer)
+        # else leave empty — better than recording our own GSTIN as supplier
 
     # --- PAN: derived from GSTIN chars 3..12, or an explicit PAN label
+    if sup.gstin and is_own_company_gstin(sup.gstin):
+        alt = _pick_supplier_gstin(all_gstins)
+        sup.gstin = alt or ""
     if sup.gstin:
-        if sup.gstin == OWN_COMPANY_GSTIN and len(set(all_gstins)) > 1:
-            # Prefer vendor GSTIN over our own
-            alt = _pick_supplier_gstin(all_gstins)
-            if alt:
-                sup.gstin = alt
         sup.pan = sup.gstin[2:12]
     else:
         for ln in lines:
             if re.search(r"\bPAN\b", ln.text, re.IGNORECASE):
                 m = PAN_RE.search(ln.text.upper())
-                if m:
+                if m and m.group(1) != OWN_COMPANY_GSTIN[2:12]:
                     sup.pan = m.group(1)
                     break
 
-    # --- name: always top / top-left trading name; never buyer / gibberish / meta
+    # --- name: always top / top-left trading name; never email / buyer / meta
     name_idx = None
     best: Optional[tuple] = None  # (score, idx, name)
     # Hard cap: supplier letterhead is in the top band, not mid-page table headers
@@ -597,6 +644,11 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
             continue
         if re.search(r"\bIRN\b|Ack\s*No", t, re.IGNORECASE):
             continue
+        # Skip pure contact lines (email / phone) before any name split
+        if EMAIL_RE.search(t) and sum(c.isalpha() for c in EMAIL_RE.sub(" ", t)) < 8:
+            continue
+        if EMAIL_RE.fullmatch(t.strip()):
+            continue
         if SUPPLIER_NAME_SKIP_RE.search(t) or SUPPLIER_NAME_META_RE.search(t):
             continue
         if re.fullmatch(r"[\d\s/|.,-]+", t):
@@ -605,9 +657,12 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
             continue
         if sum(c.isalpha() for c in t) < 5:
             continue
+        # Peel right-side Tally columns glued onto the letterhead line
         cand = _clean_value(re.split(
-            r"\bGSTIN\b|\bGST\b|\bInvoice\b|\bIRN\b|\bACK\b",
+            r"\bGSTIN\b|\bGST\b|\bInvoice\b|\bIRN\b|\bACK\b|\bDated\b|"
+            r"\bDelivery\b|\bReference\b|\bBuyer's?\b",
             t, flags=re.IGNORECASE)[0])
+        cand = EMAIL_RE.sub(" ", cand)
         cand = _normalize_supplier_name(cand)
         if not cand or is_bad_supplier_name(cand):
             continue
@@ -625,21 +680,21 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
         sup.name = ""
         name_idx = None
 
-    # GSTIN often sits below the name; if header cut was too aggressive, use page text
+    # GSTIN often sits below the name; never refill from the buyer block alone
     if not sup.gstin:
-        all_gstins = GSTIN_RE.findall(body_text.upper())
-        if all_gstins:
-            sup.gstin = _pick_supplier_gstin(all_gstins)
-            if sup.gstin:
-                # Never keep only our GSTIN as "supplier" when others exist
-                if sup.gstin == OWN_COMPANY_GSTIN:
-                    others = [g for g in all_gstins if g.replace(" ", "").upper() != OWN_COMPANY_GSTIN]
-                    if others:
-                        sup.gstin = _pick_supplier_gstin(others)
-                if sup.gstin:
-                    sup.pan = sup.gstin[2:12]
-                    if sup.gstin[:2] in STATE_CODES:
-                        sup.billing_state = STATE_CODES[sup.gstin[:2]]
+        alt = _pick_supplier_gstin(
+            [
+                g
+                for ln in lines
+                if ln.cy < first_buyer_y
+                for g in GSTIN_RE.findall(ln.text.upper())
+            ]
+        )
+        if alt:
+            sup.gstin = alt
+            sup.pan = alt[2:12]
+            if alt[:2] in STATE_CODES:
+                sup.billing_state = STATE_CODES[alt[:2]]
 
     # --- address: left-side header lines after the name, until label lines
     addr_parts: List[str] = []
@@ -692,26 +747,38 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
     if sup.name and is_bad_supplier_name(sup.name):
         # Leave empty rather than return Das CNC / gibberish / meta defaults
         sup.name = ""
-    # Drop own-company GSTIN if it was the only pick (buyer misread as supplier)
-    if sup.gstin == OWN_COMPANY_GSTIN:
-        # Keep only if no alternative existed in document
+    # Drop own-company GSTIN (incl. OCR I/1 mangling) — empty beats wrong vendor
+    if sup.gstin and is_own_company_gstin(sup.gstin):
         others = [
             g.replace(" ", "").upper()
             for g in GSTIN_RE.findall(body_text.upper())
-            if g.replace(" ", "").upper() != OWN_COMPANY_GSTIN
+            if not is_own_company_gstin(g)
         ]
         if others:
             sup.gstin = others[0]
             sup.pan = sup.gstin[2:12]
         else:
-            # Alone = likely buyer-only page misparse; clear so review flags it
             sup.gstin = ""
-            sup.pan = ""
+            if (sup.pan or "") == OWN_COMPANY_GSTIN[2:12]:
+                sup.pan = ""
+    # Company PAN at foot of Tally invoices (when GSTIN OCR failed)
+    if not (sup.pan or "").strip():
+        for ln in lines:
+            m = PAN_RE.search(ln.text.upper())
+            if not m:
+                continue
+            pan = m.group(1).upper()
+            if pan == OWN_COMPANY_GSTIN[2:12]:
+                continue
+            # Prefer labeled PAN; else accept a lone PAN token in the footer
+            if re.search(r"(?i)\bpan\b", ln.text) or ln.cy > page.height * 0.70:
+                sup.pan = pan
+                break
     sup.current_address = address
     sup.billing_address = address
 
     # --- state from the GSTIN state code
-    if sup.gstin[:2] in STATE_CODES:
+    if (sup.gstin or "")[:2] in STATE_CODES:
         sup.billing_state = STATE_CODES[sup.gstin[:2]]
 
     # --- phone / email: header region only (body would leak buyer contacts)
@@ -813,6 +880,23 @@ OWN_COMPANY_NAME_RE = re.compile(
     r"\bdas\s*cnc\s*(?:products?\s*)?(?:pvt|private)?\s*(?:ltd|limited)\b|"
     r"\bdas\s*c\.?\s*n\.?\s*c\.?\b"
 )
+
+
+def is_own_company_gstin(g: str) -> bool:
+    """True for Das CNC GSTIN even when OCR mangles I↔1 / O↔0."""
+    a = re.sub(r"[^A-Z0-9]", "", (g or "").upper())
+    b = OWN_COMPANY_GSTIN
+    if not a:
+        return False
+    if a == b:
+        return True
+    # Same state+PAN body (chars 0..11); entity/check digits often OCR-noisy
+    if len(a) >= 12 and len(b) >= 12:
+        def fold(s: str) -> str:
+            return s[:12].replace("I", "1").replace("O", "0")
+        if fold(a) == fold(b):
+            return True
+    return False
 
 META_ROW_RE = re.compile(
     r"your\s*dc|dcno|dc\s*no|po\s*no|narration|being\s|ref\s*date|logistics|"
@@ -955,7 +1039,8 @@ HEADER_TOKENS = {
     ],
     "amount": [
         r"taxable|value",
-        r"\bamount\b",
+        # OCR often truncates Amount → Amoun / Amt
+        r"\bamoun|amt\b|\bamount\b",
     ],
 }
 
@@ -992,6 +1077,24 @@ def _match_header_words(words: List[Word]) -> Optional[dict]:
                         if "amount" not in found:
                             found["amount"] = Word(w.text, w.conf, mid, w.y0, w.x1, w.y1)
                         break
+                    # Tally OCR often merges "HSN/SAC Quantity" into one box
+                    if col == "hsn" and re.search(
+                        r"(?i)qty|quantity", w.text
+                    ):
+                        mid = (w.x0 + w.x1) / 2.0
+                        found["hsn"] = Word(w.text, w.conf, w.x0, w.y0, mid, w.y1)
+                        if "qty" not in found:
+                            found["qty"] = Word(
+                                w.text, w.conf, mid, w.y0, w.x1, w.y1
+                            )
+                        break
+                    if col == "qty" and re.search(r"(?i)hsn|sac", w.text):
+                        # Prefer the right half as qty when HSN+Qty glued
+                        mid = (w.x0 + w.x1) / 2.0
+                        if "hsn" not in found:
+                            found["hsn"] = Word(w.text, w.conf, w.x0, w.y0, mid, w.y1)
+                        found["qty"] = Word(w.text, w.conf, mid, w.y0, w.x1, w.y1)
+                        break
                     # "Rate" under CGST/Tax band: skip if neighbors are tax labels
                     if col in ("rate", "amount"):
                         nearby = " ".join(
@@ -1004,6 +1107,13 @@ def _match_header_words(words: List[Word]) -> Optional[dict]:
                     if col == "rate" and "amount" in found and w.cx > found["amount"].cx:
                         continue
                     found[col] = w
+                    break
+    # Infer Amount from a lonely rightmost "Amoun"/"per" neighbour if still missing
+    if "amount" not in found and "rate" in found:
+        for w in ordered:
+            if re.search(r"(?i)^amoun|^amt$|\bamount\b", w.text):
+                if w.cx > found["rate"].cx:
+                    found["amount"] = w
                     break
     # Two columns are enough when they are the item name and the line amount.
     # A rate column still needs a third anchor so a random "rate" label is ignored.
@@ -1258,6 +1368,22 @@ def _extract_line_items_from_page(
         qty_v = _col_vals("qty")
         rate_v = _col_vals("rate")
         amt_v = [a for a in _col_vals("amount") if a > 0]
+        # Qty often OCR-glued into the HSN cell: "39201019 5.000KGS"
+        if not qty_v and cells.get("hsn"):
+            for w in cells["hsn"]:
+                peeled = _values_in_token(w.text, "qty")
+                # Prefer the unit-glued qty over a bare HSN integer
+                for v in _values_in_token(
+                    re.sub(r"^\d{4,8}\s*", "", w.text), "qty"
+                ):
+                    if v not in peeled:
+                        peeled.append(v)
+                for v in peeled:
+                    if 0 < v < 100000 and v not in qty_v:
+                        # Skip pure 6–8 digit HSN codes used as qty
+                        if v >= 1000 and abs(v - round(v)) < 1e-9 and len(str(int(v))) >= 6:
+                            continue
+                        qty_v.append(v)
         # GST % sitting in the amount band is not the line amount when a real
         # amount is also there (this was the "rate saved as amount" bug).
         if any(not _is_gst_percent(a) and a > 28 for a in amt_v):
@@ -1405,6 +1531,17 @@ def _extract_line_items_from_page(
                 if best:
                     qty, price, total = best
 
+            # Amount-only lines: no qty/rate columns on the sheet, or both values
+            # missing after OCR — treat as qty=1 × rate=amount (service / lump bills).
+            has_qty_col = "qty" in col_x
+            has_rate_col = "rate" in col_x
+            if total > 0 and (not qty or qty <= 0) and (not price or price <= 0):
+                if (not has_qty_col and not has_rate_col) or (
+                    not qty_v and not rate_v
+                ):
+                    qty = 1.0
+                    price = round(float(total), 2)
+
         desc_words = []
         for w in cells.get("description", []):
             # Pure HSN/SAC cells sometimes drift into the description band
@@ -1506,6 +1643,22 @@ def _normalize_charge_item(it: LineItem) -> LineItem:
     it.quantity = 1.0
     it.unit_price = round(amount, 2)
     it.total = round(amount, 2)
+    return it
+
+
+def _normalize_amount_only_item(it: LineItem) -> LineItem:
+    """If only an amount was read (no qty/rate), use qty=1 and rate=amount."""
+    amount = float(it.total or 0)
+    qty = float(it.quantity or 0)
+    rate = float(it.unit_price or 0)
+    if amount <= 0 and rate > 0 and qty <= 0:
+        # Rate printed without qty/amount — treat as single unit
+        amount = rate
+        it.total = round(amount, 2)
+    if amount > 0 and qty <= 0 and rate <= 0:
+        it.quantity = 1.0
+        it.unit_price = round(amount, 2)
+        it.total = round(amount, 2)
     return it
 
 
@@ -1616,6 +1769,15 @@ def _is_junk_line_item(it: LineItem) -> bool:
     # OCR-garbled totals rows ("rotal", "tota1")
     if re.fullmatch(r"(?:rotal|tota[l1]|sub\s*total|total)", desc, re.IGNORECASE):
         return True
+    # Qty/unit crumbs that became fake rows ("000NOS", "5.000KGS")
+    if re.fullmatch(
+        r"[\d.,]*\s*(?:kgs?|nos?|pcs?|units?|rolls?|mtrs?)\.?",
+        desc,
+        re.IGNORECASE,
+    ):
+        return True
+    if len(desc) <= 6 and not re.search(r"[A-Za-z]{3,}", desc):
+        return True
     # Empty economics (no qty, rate, or amount)
     if not it.total and not it.quantity and not it.unit_price:
         return True
@@ -1674,6 +1836,8 @@ def extract_line_items(
             continue
         if _is_charge_description(it.description):
             it = _normalize_charge_item(it)
+        else:
+            it = _normalize_amount_only_item(it)
         cleaned.append(it)
 
     # Post-pass: packing/handling/freight often sit after the item grid
@@ -1733,6 +1897,8 @@ TOTAL_ANCHORS = [
     r"total\s*amount(?!\s*before)",
     r"net\s*amount\s*payable", r"amount\s*payable", r"amount\s*chargeable",
     r"current\s*bill\s*amount", r"net\s*payable",
+    # OCR truncations of "Total" on Tally footers
+    r"\btota[l1]\b", r"\bota\b",
 ]
 
 ROUND_OFF_RE = re.compile(
@@ -2158,6 +2324,27 @@ def extract_totals_and_tax(pages: List[Page], result: InvoiceResult) -> None:
     tax_sum = round(sum(t.amount for t in tax_lines), 2)
     if (not tax_sum) and tax_labeled:
         tax_sum = round(tax_labeled, 2)
+
+    # Prefer taxable base printed on tax lines when Sub Total OCR failed or
+    # line items are shifted (duplicate amounts → inflated item sum).
+    if tax_lines:
+        bases = [float(t.base or 0) for t in tax_lines if float(t.base or 0) > 0]
+        if bases:
+            from collections import Counter
+            tax_base = Counter(round(b, 2) for b in bases).most_common(1)[0][0]
+            item_sum = round(
+                sum(float(it.total or 0) for it in result.line_items), 2
+            ) if result.line_items else 0.0
+            tax_implies = abs(tax_sum - round(tax_base * 0.18, 2)) <= 1.5 or abs(
+                tax_sum - round(tax_base * sum(float(t.rate or 0) for t in tax_lines) / 100.0, 2)
+            ) <= 1.5
+            if tax_base and tax_implies:
+                if not base:
+                    base = tax_base
+                elif item_sum and abs(base - item_sum) <= 1.0 and abs(base - tax_base) > 1.5:
+                    base = tax_base
+                elif abs(base - tax_base) > max(2.0, 0.05 * tax_base):
+                    base = tax_base
 
     # Prefer explicit Round Off label; else infer when gap is paisa-scale (≤ ₹1)
     round_off = early_round_off if early_round_off else None
