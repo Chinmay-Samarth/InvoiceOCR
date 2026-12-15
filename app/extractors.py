@@ -333,6 +333,8 @@ def _clean_item_description(text: str) -> str:
     # 6-digit heading when not the start of a longer numeric code
     t = re.sub(r"^\s*\d{6}(?=\D)", "", t)
     t = t.lstrip(" .:;-|/\\")
+    # Glued drawing/part code + name: B401000HEAD → B401000 HEAD
+    t = re.sub(r"\b([A-Z]?\d{4,})([A-Z][A-Za-z]{2,})", r"\1 \2", t)
 
     # leading serial: "1 ", "2|", "3.", or fused row index "1HOUSING"
     # (do not strip sizes like 2 Inch, 2MM, 1F921)
@@ -1060,7 +1062,11 @@ def extract_invoice(pages: List[Page], result: InvoiceResult) -> None:
 HEADER_TOKENS = {
     "description": [
         r"description|particulars|product\s*name|item\s*description|drawing",
-        r"goods|item",
+        r"goods|item|process\s*name",
+    ],
+    "process": [
+        r"process\s*name|\bprocess\b",
+        None,
     ],
     "hsn": [r"hsn|sac", None],
     "qty": [r"qty|quantity", r"pkgs|\buom\b"],
@@ -1251,7 +1257,6 @@ def _is_table_end(ln: Line) -> bool:
         r"output\s*(cgst|sgst|igst|utgst|tax)|"
         r"total\s*(?:cgst|sgst|igst|utgst|tax|gst)|"
         r"add\s*:?\s*(?:cgst|sgst|igst|utgst)|"
-        r"\b(?:cgst|sgst|igst|utgst)\b|"
         r"gst\s*%|hsn\s*/?\s*sac.*taxable|"
         r"\brcm\b|in\s*words?|declaration|precaution|precation|"
         r"terms\s*(?:and|&)\s*conditions",
@@ -1274,8 +1279,7 @@ def _is_table_end(ln: Line) -> bool:
 _TAX_ROW_RE = re.compile(
     r"output\s*(?:igst|cgst|sgst|utgst|tax)|"
     r"add\s*:?\s*(?:igst|cgst|sgst|utgst)|"
-    r"\b(?:igst|cgst|sgst|utgst)\b|"
-    r"total\s*(?:tax|gst)|"
+    r"total\s*(?:tax|gst|igst|cgst|sgst|utgst)|"
     r"tax\s*amount|gst\s*amount|"
     r"round\s*off|"
     r"taxable\s*(?:amt|amount|value)|"
@@ -1358,7 +1362,7 @@ def _extract_line_items_from_page(
             return "tax"
         return "description"
 
-    max_gap = max(page.height * 0.08, 400.0)
+    max_gap = max(page.height * 0.18, 520.0)
     prev_y: Optional[float] = None
     items: List[LineItem] = []
     current: Optional[LineItem] = None
@@ -1373,15 +1377,17 @@ def _extract_line_items_from_page(
         if _SUBTOTAL_ROW_RE.search(ln.text.strip()):
             continue
         # Tax / GST summary rows belong in tax_lines — never in line_items.
-        if _TAX_ROW_RE.search(ln.text) and not re.search(
-            r"(?i)(?:description|particulars|product\s*name).{0,30}"
-            r"(?:qty|quantity|rate|amount)",
-            ln.text,
-        ):
-            break
+        # Do not stop on a goods row that merely sits under CGST/SGST columns.
+        if _TAX_ROW_RE.search(ln.text) and not _row_looks_like_goods_line(ln):
+            if not re.search(
+                r"(?i)(?:description|particulars|product\s*name).{0,30}"
+                r"(?:qty|quantity|rate|amount)",
+                ln.text,
+            ):
+                break
         # skip handwriting / stamp noise (low recognition confidence)
         confs = [w.conf for w in ln.words]
-        if confs and sum(confs) / len(confs) < 0.6:
+        if confs and sum(confs) / len(confs) < 0.45:
             continue
 
         cells = {c: [] for c in list(col_x) + ["description", "tax", "other"]}
@@ -1578,11 +1584,18 @@ def _extract_line_items_from_page(
                     price = round(float(total), 2)
 
         desc_words = []
-        for w in cells.get("description", []):
+        for w in cells.get("description", []) + cells.get("process", []):
             # Pure HSN/SAC cells sometimes drift into the description band
             if re.fullmatch(r"\d{4}|\d{6}|\d{8}", w.text.strip()):
                 continue
             desc_words.append(w.text)
+        # Process / grade tokens (ENP, ZN, BLACKENING) often land in the HSN band
+        for w in cells.get("hsn", []) + cells.get("other", []):
+            tok = w.text.strip()
+            if re.fullmatch(r"\d{4}|\d{6}|\d{8}", tok):
+                continue
+            if re.search(r"[A-Za-z]{2,}", tok) and tok not in desc_words:
+                desc_words.append(tok)
         desc_text = _clean_item_description(" ".join(desc_words))
         # Name often lands in the HSN column when OCR merges code + title
         if not desc_text and cells.get("hsn"):
@@ -1609,8 +1622,9 @@ def _extract_line_items_from_page(
 
         if total or price:
             if not desc_text:
-                # Economics-only continuation (common when OCR splits a table row)
-                if current is not None:
+                # Economics-only: fill the open row, or start a new one when
+                # the previous item is already complete (AGN 4-row → 1-row bug).
+                if current is not None and not _line_item_complete(current):
                     if qty and not current.quantity:
                         current.quantity = qty
                     if price and not current.unit_price:
@@ -1630,14 +1644,15 @@ def _extract_line_items_from_page(
                         if abs(dlt) >= 0.01 and abs(dlt) <= max(2.0, 0.02 * abs(current.total)):
                             current.round_off = dlt
                     prev_y = ln.cy
+                    continue
+            if desc_text and META_ROW_RE.search(desc_text):
                 continue
-            if META_ROW_RE.search(desc_text):
-                continue
-            if re.search(r"^(?:your\s*dc|narration)\b", desc_text, re.IGNORECASE):
+            if desc_text and re.search(r"^(?:your\s*dc|narration)\b", desc_text, re.IGNORECASE):
                 continue
             # Category header rows with no economics (e.g. "Labour Jobwork Services")
             if (
-                re.search(r"^labour\s*jobwork\s*services\b", desc_text, re.IGNORECASE)
+                desc_text
+                and re.search(r"^labour\s*jobwork\s*services\b", desc_text, re.IGNORECASE)
                 and not total and not price
             ):
                 continue
@@ -1651,7 +1666,7 @@ def _extract_line_items_from_page(
                 if abs(delta) >= 0.01 and abs(delta) <= max(2.0, 0.02 * abs(total)):
                     line_round = delta
             current = LineItem(
-                description=desc_text,
+                description=desc_text or (current.description if current and not _line_item_complete(current) else ""),
                 quantity=qty,
                 unit_price=price,
                 total=total,
@@ -1659,18 +1674,24 @@ def _extract_line_items_from_page(
             )
             items.append(current)
             prev_y = ln.cy
-        elif desc_text and current is not None and len(desc_text) > 2:
-            # Never merge supplier notes / process annotations into the item name
+        elif desc_text and len(desc_text) > 2:
             if META_ROW_RE.search(desc_text) or _is_supplier_note_fragment(desc_text):
                 continue
             cleaned = _clean_item_description(desc_text)
             if not cleaned or len(cleaned) <= 2 or _is_supplier_note_fragment(cleaned):
                 continue
-            current.description = _clean_item_description(
-                (current.description + " " + cleaned).strip()
-            )
-            prev_y = ln.cy
-        # Do not create empty "description-only" placeholder rows
+            if current is not None and (
+                not _line_item_complete(current) or _looks_like_desc_wrap(cleaned)
+            ):
+                current.description = _clean_item_description(
+                    (current.description + " " + cleaned).strip()
+                )
+                prev_y = ln.cy
+            elif current is None or _line_item_complete(current):
+                # New item whose qty/rate is on the next OCR line
+                current = LineItem(description=cleaned, quantity=0, unit_price=0, total=0)
+                items.append(current)
+                prev_y = ln.cy
 
     return items
 
@@ -1814,7 +1835,7 @@ def _is_tax_line_item_desc(desc: str) -> bool:
 
 def _is_junk_line_item(it: LineItem) -> bool:
     desc = (it.description or "").strip()
-    if not desc and not it.total:
+    if not desc:
         return True
     if _is_tax_line_item_desc(desc):
         return True
@@ -1847,9 +1868,43 @@ def _is_junk_line_item(it: LineItem) -> bool:
     ):
         return True
     if len(desc) <= 6 and not re.search(r"[A-Za-z]{3,}", desc):
-        return True
+        # Keep part codes like F671 / A12 when the row has qty/rate/amount
+        if not (it.total or (it.quantity and it.unit_price)):
+            return True
     # Empty economics (no qty, rate, or amount)
     if not it.total and not it.quantity and not it.unit_price:
+        return True
+    return False
+
+
+def _line_item_complete(it: Optional[LineItem]) -> bool:
+    if it is None:
+        return False
+    has_amt = bool(it.total)
+    has_pair = bool(it.quantity and it.unit_price)
+    return bool(has_amt or has_pair)
+
+
+def _looks_like_desc_wrap(text: str) -> bool:
+    """True when a desc-only line continues the previous item (SCREW, 19mm Hex)."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if re.match(r"(?i)^(?:mm|hex|dia|nb|od|id|bundles?|part\s*no|grade|blackening)\b", t):
+        return True
+    if len(t) <= 22 and not re.match(r"^[A-Z]{0,3}\d{3,}", t):
+        return True
+    return False
+
+
+def _row_looks_like_goods_line(ln: Line) -> bool:
+    """Goods row under a tax-column header, not a GST summary."""
+    t = ln.text or ""
+    if re.search(r"(?i)\b(?:output|add\s*:|total\s+(?:cgst|sgst|igst))\b", t):
+        return False
+    if re.search(r"(?i)\b(?:nos?|kgs?|pcs?|units?|qty|quantity)\b", t) and re.search(r"\d", t):
+        return True
+    if re.search(r"[A-Za-z]{3,}", t) and len(re.findall(r"\d+(?:[.,]\d+)?", t)) >= 2:
         return True
     return False
 
