@@ -34,6 +34,7 @@ DOC_PAPER = "paper_gst"
 DOC_FUEL = "thermal_fuel"
 DOC_RESTAURANT = "thermal_restaurant"
 DOC_UTILITY = "thermal_utility"
+DOC_ELECTRICITY = "electricity_bill"
 DOC_GENERIC = "thermal_generic"
 
 FUEL_KW = re.compile(
@@ -63,6 +64,16 @@ UTILITY_KW = re.compile(
     r"sewerage\s*board|use\s*aerator|borewell)\b|"
     r"water\s*charges|sanitary\s*charges|net\s*amount\s*due|"
     r"bangalore\s*water\s*supply"
+    r")"
+)
+ELECTRICITY_KW = re.compile(
+    r"(?i)(?:"
+    r"\b(?:bescom|hescom|mescom|gescom|kseb|tneb|tangedco|maha\s*discom|"
+    r"electricity\s*bill|power\s*bill|energy\s*charges?|fixed\s*charges?|"
+    r"consumed\s*units|meter\s*no|sanctioned\s*load|kvah|kwh|"
+    r"electricity\s*tax|fuel\s*adjustment|tod\s*charges?|"
+    r"account\s*id|consumer\s*number|rr\s*number)\b|"
+    r"energy\s*charges?|electricity\s*bill"
     r")"
 )
 PAPER_KW = re.compile(
@@ -130,10 +141,13 @@ def classify_document(pages: List[Page]) -> str:
     fuel = _score(blob, FUEL_KW)
     rest = _score(blob, RESTAURANT_KW)
     util = _score(blob, UTILITY_KW)
+    elec = _score(blob, ELECTRICITY_KW)
     paper = _score(blob, PAPER_KW)
-    thermal_best = max(fuel, rest, util)
+    thermal_best = max(fuel, rest, util, elec)
 
     def _pick_thermal() -> str:
+        if elec >= fuel and elec >= rest and elec >= util and elec > 0:
+            return DOC_ELECTRICITY
         if fuel >= rest and fuel >= util and fuel > 0:
             return DOC_FUEL
         if util >= rest and util > 0:
@@ -142,7 +156,13 @@ def classify_document(pages: List[Page]) -> str:
             return DOC_RESTAURANT
         return DOC_GENERIC
 
+    # Electricity bills are often wide A4 — check before generic paper
+    if elec >= 3 and elec >= paper:
+        return DOC_ELECTRICITY
+
     if geom:
+        if elec >= 2 and elec >= fuel and elec >= rest and elec >= util:
+            return DOC_ELECTRICITY
         if fuel >= 2 and fuel >= rest and fuel >= util:
             return DOC_FUEL
         if util >= 2 and util >= rest:
@@ -1076,6 +1096,110 @@ def _extract_utility(pages: List[Page], result: InvoiceResult) -> None:
     result.totals.tax_amount = 0.0
 
 
+# ---------------------------------------------------------------- electricity bill
+
+_ELEC_CHARGE_RE = re.compile(
+    r"(?i)^\s*(?P<label>"
+    r"energy\s*charges?|fixed\s*charges?|demand\s*charges?|"
+    r"electricity\s*tax|fuel\s*(?:adjustment|surcharge)|"
+    r"tod\s*charges?|meter\s*rent|duty|surcharge|"
+    r"wheeling|additional\s*tax|sgst|cgst|igst|tax"
+    r")\s*[:=]?\s*(?P<amt>\d[\d,]*\.?\d*)\s*$"
+)
+
+
+def _extract_electricity(pages: List[Page], result: InvoiceResult) -> None:
+    """BESCOM / DISCOM style electricity bill → charge lines + tax if present."""
+    lines = _clean_lines(pages)
+    blob = "\n".join(ln.text for ln in lines)
+    kv = _kv_map(lines)
+
+    for ln in lines[:12]:
+        if re.search(
+            r"(?i)\b(?:bescom|hescom|mescom|gescom|kseb|tangedco|electricity\s*board)\b",
+            ln.text,
+        ):
+            result.supplier.name = re.sub(r"\s+", " ", ln.text).strip()[:80]
+            break
+    if not result.supplier.name or is_bad_supplier_name(result.supplier.name):
+        result.supplier.name = _header_name(lines) or "Electricity Board"
+        if is_bad_supplier_name(result.supplier.name):
+            result.supplier.name = "Electricity Board"
+
+    _apply_gstin(result, blob + "\n" + _all_text(pages))
+    result.invoice.number = (
+        _find_kv(kv, "bill no", "account id", "consumer number", "rr number", "rr no")
+        or ""
+    )
+    if not result.invoice.number:
+        m = re.search(
+            r"(?i)(?:bill\s*no|account\s*id|rr\s*no)\s*[:=]?\s*([A-Z0-9/-]+)",
+            blob,
+        )
+        if m:
+            result.invoice.number = m.group(1)
+    result.invoice.date = _first_date(_find_kv(kv, "bill date", "date") or blob)
+    result.invoice.due_date = _find_kv(kv, "due date") or ""
+
+    items: List[LineItem] = []
+    tax_lines: List[TaxLine] = []
+    seen = set()
+    for ln in lines:
+        t = _normalize_thermal_text(ln.text.replace(",", ""))
+        m = _ELEC_CHARGE_RE.match(t)
+        if not m:
+            am = AMOUNT_TAIL_RE.match(t)
+            if am and re.search(
+                r"(?i)energy|fixed|demand|electricity|fuel|tod|meter\s*rent",
+                am.group("label"),
+            ):
+                label = re.sub(r"\s+", " ", am.group("label")).strip().title()
+                amount = parse_amount(am.group("amount")) or 0.0
+            else:
+                continue
+        else:
+            label = re.sub(r"\s+", " ", m.group("label")).strip().title()
+            amount = parse_amount(m.group("amt")) or 0.0
+        if amount <= 0:
+            continue
+        key = label.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if re.search(r"(?i)\b(?:cgst|sgst|igst|electricity\s*tax|tax)\b", label):
+            kind = "IGST"
+            if re.search(r"(?i)cgst", label):
+                kind = "CGST"
+            elif re.search(r"(?i)sgst", label):
+                kind = "SGST"
+            tax_lines.append(TaxLine(kind=kind, rate=0, base=0, amount=round(amount, 2)))
+        else:
+            items.append(LineItem(
+                description=label, quantity=1.0, unit_price=amount, total=amount,
+            ))
+
+    if not items:
+        net = _money(
+            _find_kv(kv, "net amount", "amount payable", "total amount", "grand total")
+        )
+        if net:
+            items = [LineItem(
+                description="Electricity Charges",
+                quantity=1.0,
+                unit_price=net,
+                total=net,
+            )]
+
+    result.line_items = items
+    result.tax_lines = tax_lines
+    base = round(sum(it.total for it in items), 2)
+    tax = round(sum(t.amount for t in tax_lines), 2)
+    result.totals.base_amount = base
+    result.totals.tax_amount = tax
+    net = _money(_find_kv(kv, "net amount", "amount payable", "total amount"))
+    result.totals.total_amount = net or round(base + tax, 2)
+
+
 # ---------------------------------------------------------------- generic thermal
 
 def _extract_generic(pages: List[Page], result: InvoiceResult) -> None:
@@ -1115,6 +1239,8 @@ def extract_thermal(pages: List[Page], doc_type: str) -> InvoiceResult:
         _extract_restaurant(pages, result)
     elif doc_type == DOC_UTILITY:
         _extract_utility(pages, result)
+    elif doc_type == DOC_ELECTRICITY:
+        _extract_electricity(pages, result)
     else:
         _extract_generic(pages, result)
         result.document_type = DOC_GENERIC

@@ -40,6 +40,8 @@ class LineItem(BaseModel):
     quantity: float = 0
     unit_price: float = 0
     total: float = 0
+    # qty * rate − total when they disagree (paisa / rounding); 0 when they tally
+    round_off: float = 0
 
 
 class TaxLine(BaseModel):

@@ -4,6 +4,7 @@ Pipeline: PDF pages are rendered with PyMuPDF, optionally downscaled, then run
 through PaddleOCR.  Word boxes are grouped into visual lines for extractors.
 """
 import os
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import List, Optional
@@ -248,12 +249,17 @@ def _preprocess_thermal(img: np.ndarray) -> np.ndarray:
 
 
 def _group_lines(words: List[Word]) -> List[Line]:
-    """Group word boxes into visual lines by vertical-center proximity."""
+    """Group word boxes into visual lines by vertical-center proximity.
+
+    Threshold is intentionally tight so qty/rate from the next table row
+    do not bleed into the previous description line.
+    """
     if not words:
         return []
     words = sorted(words, key=lambda w: (w.cy, w.x0))
     med_h = float(np.median([w.height for w in words]))
-    threshold = max(med_h * 0.55, 6.0)
+    # Was 0.55·median_h — that often merged adjacent item rows on dense tables.
+    threshold = max(med_h * 0.40, 5.0)
 
     lines: List[Line] = []
     for w in words:
@@ -305,6 +311,47 @@ def _merge_words(base: List[Word], extra: List[Word]) -> List[Word]:
         if prev is None or w.conf > prev.conf:
             by_key[key] = w
     return list(by_key.values())
+
+
+_INVOICE_ORIENT_KW = re.compile(
+    r"(?i)\b(?:tax\s*invoice|invoice|gstin|hsn|taxable|cgst|sgst|igst|"
+    r"quantity|amount|total|bill\s*to|supplier)\b"
+)
+
+
+def _score_orientation_words(words: List[Word]) -> float:
+    if not words:
+        return -1.0
+    text = " ".join(w.text for w in words)
+    hits = len(_INVOICE_ORIENT_KW.findall(text))
+    return len(words) * 0.15 + hits * 8.0
+
+
+def _upright_invoice_image(ocr, img: np.ndarray, max_side: int) -> np.ndarray:
+    """Portrait-upright the page when a landscape scan is rotated sideways.
+
+    True wide (horizontal layout) invoices stay as-is when they already score
+    well; sideways scans are rotated 90° so extractors see normal rows.
+    """
+    import re as _re  # local; module may not import re at top for this helper
+
+    h, w = img.shape[:2]
+    # Only consider landscape pages — portrait is already the common case
+    if w <= h * 1.12:
+        return img
+
+    def probe(candidate: np.ndarray) -> float:
+        small = _limit_image_size(candidate, min(max_side, 1400) if max_side else 1400)
+        return _score_orientation_words(_ocr_numpy_to_words(ocr, small))
+
+    original_score = probe(img)
+    best_score, best_img = original_score, img
+    for rot in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        rotated = cv2.rotate(img, rot)
+        score = probe(rotated)
+        if score > best_score + 5:
+            best_score, best_img = score, rotated
+    return best_img
 
 
 def _region_pass_words(
@@ -371,6 +418,11 @@ def ocr_file(
                 side = max(max_side, 2800) if max_side > 0 else max_side
             else:
                 side = max_side
+                # Sideways landscape scans → rotate to portrait before extractors
+                try:
+                    img = _upright_invoice_image(ocr, img, side)
+                except Exception as exc:
+                    print(f"OCR orientation check skipped: {exc}")
             img = _limit_image_size(img, side)
             words = _ocr_numpy_to_words(ocr, img)
             if do_regions and not thermal_like:

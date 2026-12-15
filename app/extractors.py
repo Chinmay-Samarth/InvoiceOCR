@@ -493,7 +493,13 @@ def is_bad_supplier_name(name: str) -> bool:
 def _normalize_supplier_name(name: str) -> str:
     """Strip M/s / Messrs prefixes and trailing FY tags; keep trading name."""
     t = _clean_value(name or "")
-    t = re.sub(r"(?i)^\s*(?:m/s\.?|m\.s\.?|messrs\.?|messers\.?)\s*", "", t)
+    # Leading M/s / M.s / Messrs (with or without slash/dot)
+    t = re.sub(
+        r"(?i)^\s*(?:m\s*/\s*s\.?|m\.?\s*s\.?|messrs?\.?|messers\.?)\s+",
+        "",
+        t,
+    )
+    t = re.sub(r"(?i)^\s*m/s\.?\s*", "", t)
     # Strip emails / phones glued onto the name line
     t = EMAIL_RE.sub(" ", t)
     t = re.sub(
@@ -509,46 +515,64 @@ def _normalize_supplier_name(name: str) -> str:
     return _clean_value(t)
 
 
+def _line_median_height(ln: Line) -> float:
+    if not ln.words:
+        return 0.0
+    hs = sorted(w.height for w in ln.words)
+    return float(hs[len(hs) // 2])
+
+
 def _score_supplier_name_candidate(cand: str, ln: Line, page: Page) -> float:
-    """Higher = better. Supplier name is almost always top / top-left."""
+    """Higher = better. Prefer top letterhead; allow top-right bold/CAPS names."""
     if not cand or is_bad_supplier_name(cand):
         return -1.0
     score = 10.0
     # Strong preference for the top band of the page
-    top_band = max(page.height * 0.28, 1.0)
+    top_band = max(page.height * 0.32, 1.0)
     if ln.cy <= top_band:
         score += 50.0 * (1.0 - (ln.cy / top_band))
     else:
         score -= 30.0 + 40.0 * min(1.0, (ln.cy - top_band) / max(page.height * 0.2, 1.0))
-    # Prefer left column only — ignore right-side "Invoice No / Dated" words
-    # that inflate mid_x on Tally letterheads and lose to the email line.
-    left_cut = page.width * 0.50
-    left_words = [w for w in (ln.words or []) if w.cx <= left_cut]
+
+    # Position: left letterhead OR top-right brand block (both common)
     mid_x = None
-    if left_words:
-        mid_x = sum(w.cx for w in left_words) / len(left_words)
-    elif ln.words:
-        mid_x = min(w.cx for w in ln.words)
+    if ln.words:
+        mid_x = sum(w.cx for w in ln.words) / len(ln.words)
+    left_cut = page.width * 0.50
+    right_cut = page.width * 0.45
     if mid_x is not None:
-        left_band = max(page.width * 0.55, 1.0)
-        if mid_x <= left_band:
-            score += 18.0 * (1.0 - mid_x / left_band)
+        if mid_x <= left_cut:
+            score += 18.0 * (1.0 - mid_x / max(left_cut, 1.0))
+        elif mid_x >= right_cut and ln.cy <= page.height * 0.22:
+            # Top-right company name / logo text
+            score += 16.0
         else:
-            score -= 20.0
+            score -= 12.0
+
     if COMPANY_HINT_RE.search(cand):
         score += 20.0
-    if re.search(r"(?i)\b(?:m/s|m\.s\.|messrs)\b", cand):
-        score += 8.0
+
+    # Bold proxy: taller-than-average header glyphs; CAPS trading names
+    letters = [c for c in cand if c.isalpha()]
+    if letters and sum(1 for c in letters if c.isupper()) / len(letters) >= 0.75:
+        score += 12.0
+    med_h = _line_median_height(ln)
+    if med_h > 0 and page.words:
+        heights = sorted(w.height for w in page.words)
+        page_med = heights[len(heights) // 2]
+        if med_h >= page_med * 1.25:
+            score += 14.0  # larger / bolder title line
+        elif med_h < page_med * 0.85 and ln.cy <= top_band:
+            score -= 10.0  # light/small header noise
+
     # Contact lines sit below letterhead — soft penalty even when not hard-rejected
     if re.search(r"(?i)@|\.com\b|\.in\b|phone|mobile|tel\b", cand):
         score -= 80.0
-    # Mild length preference for real firm names
-    letters = sum(c.isalpha() for c in cand)
-    if 8 <= letters <= 48:
+    n_letters = len(letters)
+    if 8 <= n_letters <= 48:
         score += 6.0
-    elif letters > 60:
+    elif n_letters > 60:
         score -= 10.0
-    # Very top-left letterhead boost (classic Tally: name then address then email)
     if ln.cy <= page.height * 0.20 and mid_x is not None and mid_x <= page.width * 0.45:
         score += 15.0
     return score
@@ -628,18 +652,25 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
                     sup.pan = m.group(1)
                     break
 
-    # --- name: always top / top-left trading name; never email / buyer / meta
+    # --- name: top letterhead (left OR right); never email / buyer / meta
     name_idx = None
     best: Optional[tuple] = None  # (score, idx, name)
     # Hard cap: supplier letterhead is in the top band, not mid-page table headers
-    name_y_limit = min(first_buyer_y, page.height * 0.30)
+    name_y_limit = min(first_buyer_y, page.height * 0.32)
     for i, ln in enumerate(header_lines):
         if ln.cy > name_y_limit:
             break
-        # Prefer left column; if empty (rare full-width title), try slightly wider
+        # Left letterhead first; also try right brand block (top-right names)
         t = _left_text(ln, page, frac=0.55)
         if len(t) < 5:
             t = _left_text(ln, page, frac=0.70)
+        if len(t) < 5:
+            # Top-right company name (exclude far-right invoice# column crumbs)
+            right_words = [
+                w.text for w in ln.words
+                if w.cx >= page.width * 0.45 and w.cx <= page.width * 0.92
+            ]
+            t = " ".join(right_words).strip()
         if len(t) < 5 or DOC_NOISE_RE.search(t) or _is_hexish(t):
             continue
         if re.search(r"\bIRN\b|Ack\s*No", t, re.IGNORECASE):
@@ -1035,7 +1066,11 @@ HEADER_TOKENS = {
     "qty": [r"qty|quantity", r"pkgs|\buom\b"],
     "rate": [
         r"item\s*rate|uomrate|uom\s*rate|\brate\b",
-        r"price|charges",
+        r"price",
+    ],
+    "packing": [
+        r"pack(?:ing|aging)|p\s*&\s*f|p\.?\s*&?\s*f\.?|forwarding",
+        None,
     ],
     "amount": [
         r"taxable|value",
@@ -1574,6 +1609,27 @@ def _extract_line_items_from_page(
 
         if total or price:
             if not desc_text:
+                # Economics-only continuation (common when OCR splits a table row)
+                if current is not None:
+                    if qty and not current.quantity:
+                        current.quantity = qty
+                    if price and not current.unit_price:
+                        current.unit_price = price
+                    if total and (
+                        not current.total
+                        or (
+                            current.quantity
+                            and current.unit_price
+                            and abs(current.total - current.quantity * current.unit_price) > 1
+                        )
+                    ):
+                        current.total = total
+                    if current.quantity and current.unit_price and current.total:
+                        exp = round(current.quantity * current.unit_price, 2)
+                        dlt = round(current.total - exp, 2)
+                        if abs(dlt) >= 0.01 and abs(dlt) <= max(2.0, 0.02 * abs(current.total)):
+                            current.round_off = dlt
+                    prev_y = ln.cy
                 continue
             if META_ROW_RE.search(desc_text):
                 continue
@@ -1587,11 +1643,19 @@ def _extract_line_items_from_page(
                 continue
             if total == 0 and price == 0:
                 continue
+            line_round = 0.0
+            if qty and price and total:
+                expected = round(float(qty) * float(price), 2)
+                delta = round(float(total) - expected, 2)
+                # Expose paisa / rounding gap so ERP can tally qty×rate vs amount
+                if abs(delta) >= 0.01 and abs(delta) <= max(2.0, 0.02 * abs(total)):
+                    line_round = delta
             current = LineItem(
                 description=desc_text,
                 quantity=qty,
                 unit_price=price,
                 total=total,
+                round_off=line_round,
             )
             items.append(current)
             prev_y = ln.cy
@@ -1617,9 +1681,11 @@ CHARGE_LABEL_RE = re.compile(
     r"handling\s*charges?"
     r"|pack(?:ing|aging)(?:\s*&\s*forwarding)?\s*charges?"
     r"|packing\s*&\s*forwarding"
+    r"|p\s*&\s*f\b|p\.?\s*&?\s*f\.?(?:\s*charges?)?"
     r"|forwarding\s*charges?"
     r"|freight(?:\s*charges?)?"
     r"|cartage(?:\s*charges?)?"
+    r"|labour\s*charges?"
     r"|other\s*charges?"
     r")\b"
 )
@@ -1698,10 +1764,14 @@ def _extract_charge_items_from_lines(lines: List[Line]) -> List[LineItem]:
         low = desc.lower()
         if "handling" in low:
             desc = "Handling Charges"
-        elif "packing" in low and "forward" in low:
-            desc = "Packing & Forwarding Charges"
+        elif re.search(r"\bp\s*&\s*f\b|p\.?\s*&?\s*f\.?", low) or (
+            "packing" in low and "forward" in low
+        ):
+            desc = "P&F Charges"
         elif re.search(r"pack(?:ing|aging)\s*charges?", low):
             desc = "Packaging Charges"
+        elif "labour" in low:
+            desc = "Labour Charges"
         elif "freight" in low:
             desc = "Freight"
         elif "cartage" in low:
@@ -1856,6 +1926,32 @@ def extract_line_items(
             continue
         cleaned.append(ch)
         existing.add(key)
+
+    # Packing / P&F as a *column* on each item row → one summed line (qty 1)
+    if col_x and "packing" in col_x and last_page_for_header is not None:
+        pack_total = 0.0
+        pack_x = float(col_x["packing"])
+        page = last_page_for_header
+        start = (last_header_idx or 0) + 1
+        for ln in page.lines[start:]:
+            if _is_table_end(ln) or _TAX_ROW_RE.search(ln.text):
+                break
+            for w in ln.words:
+                if abs(w.cx - pack_x) > max(page.width * 0.05, 40):
+                    continue
+                for v in _values_in_token(w.text, "amount") or cell_numbers(w.text):
+                    if v > 0 and not _is_gst_percent(v) and v < 1_000_000:
+                        pack_total += float(v)
+        pack_total = round(pack_total, 2)
+        if pack_total > 0:
+            existing = {_charge_key(it.description) for it in cleaned}
+            if not any("pack" in e or "p&f" in e or "forward" in e for e in existing):
+                cleaned.append(_normalize_charge_item(LineItem(
+                    description="Packing Charges",
+                    quantity=1.0,
+                    unit_price=pack_total,
+                    total=pack_total,
+                )))
 
     result.line_items = cleaned
 
@@ -2321,6 +2417,43 @@ def extract_totals_and_tax(pages: List[Page], result: InvoiceResult) -> None:
     if not tax_lines:
         tax_lines = _synthesize_tax_lines(lines, base, total, tax_labeled, early_round_off)
     _infer_missing_tax_kinds(tax_lines)
+
+    # Prefer OCR-printed tax amount when it is a rounding of base×rate/100
+    for t in tax_lines:
+        base_v = float(t.base or 0)
+        rate_v = float(t.rate or 0)
+        amt_v = float(t.amount or 0)
+        if base_v > 0 and rate_v > 0 and amt_v > 0:
+            calc = round(base_v * rate_v / 100.0, 2)
+            # Extracted wins when it is within ₹1 of the exact percentage calc
+            if abs(amt_v - calc) <= 1.0 and abs(amt_v - calc) > 0.001:
+                t.amount = round(amt_v, 2)  # keep extracted (already set)
+            elif abs(amt_v - calc) > 1.0 and abs(amt_v - round(calc)) <= 1.0:
+                t.amount = round(amt_v, 2)
+            # If OCR amount is nonsense vs calc, fall back to calculated
+            elif abs(amt_v - calc) > max(2.0, 0.15 * calc):
+                t.amount = calc
+
+    # Infer IGST vs CGST/SGST from labels present; drop the other family if mixed junk
+    kinds = {str(t.kind or "").upper() for t in tax_lines}
+    if "IGST" in kinds and (("CGST" in kinds) or ("SGST" in kinds)):
+        # Prefer the family whose amounts sum closer to totals.tax target later;
+        # for now drop zero-ish and keep both only if both have real amounts.
+        igst_sum = sum(float(t.amount or 0) for t in tax_lines if str(t.kind).upper() == "IGST")
+        split_sum = sum(
+            float(t.amount or 0)
+            for t in tax_lines
+            if str(t.kind).upper() in ("CGST", "SGST", "UTGST")
+        )
+        if igst_sum > 0 and split_sum > 0:
+            if igst_sum >= split_sum * 0.9:
+                tax_lines = [t for t in tax_lines if str(t.kind).upper() == "IGST"]
+            else:
+                tax_lines = [
+                    t for t in tax_lines
+                    if str(t.kind).upper() in ("CGST", "SGST", "UTGST")
+                ]
+
     tax_sum = round(sum(t.amount for t in tax_lines), 2)
     if (not tax_sum) and tax_labeled:
         tax_sum = round(tax_labeled, 2)
