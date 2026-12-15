@@ -2,20 +2,24 @@
 
 ## Layout (durable on the OCR server)
 
-Prefer a fixed path outside the git checkout (uses **C:** — no D: drive):
+Live data is **only** under `C:\InvoiceOCRData` — gold, reports, and invoices
+together. The git checkout `apps/InvoiceOCR/eval/` is a **seed copy** (schema +
+sample gold). On startup the API copies missing gold/reports into the data root.
 
 ```
 C:\InvoiceOCRData\
   ocr_cache\          # .pkl OCR boxes (do not commit)
   eval\
-    invoices\         # auto-saved on every /parse + any manual copies
-    gold\             # <stem>.json gold labels
+    invoices\         # auto-saved on every /parse
+    gold\             # <stem>.json gold labels  ← same tree as invoices
     reports\          # baseline_report.json, latest_report.json
 ```
 
+Do not label gold inside the app folder. Put new JSON in
+`C:\InvoiceOCRData\eval\gold\` using the invoice file stem.
+
 `start_ocr_windows*.bat` sets `INVOICEOCR_DATA_ROOT=C:\InvoiceOCRData` and
-`OCR_AUTO_SAVE_INVOICES=true`. On a laptop without that folder, defaults stay
-repo-relative: `.ocr_cache/` and `eval/`.
+`OCR_AUTO_SAVE_INVOICES=true`.
 
 ## Gold labels
 

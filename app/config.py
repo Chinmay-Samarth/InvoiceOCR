@@ -104,8 +104,17 @@ if OCR_FAST_MODE:
     OCR_USE_ANGLE_CLS = False
 
 # Durable eval/cache roots on the OCR server (no D: drive required).
-# Prefer INVOICEOCR_DATA_ROOT / C:\InvoiceOCRData when present; else repo-local.
+# Live gold / reports / invoices ALL live under INVOICEOCR_DATA_ROOT.
+# Repo eval/ is seed-only (copied once into the data root if missing).
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _path_is_inside(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
 
 
 def _resolve_data_root():
@@ -114,8 +123,10 @@ def _resolve_data_root():
         return Path(raw).expanduser()
     c_root = Path(r"C:\InvoiceOCRData")
     d_root = Path(r"D:\InvoiceOCRData")
-    # start_*.bat sets OCR_USE_SERVER_DATA=true → always use C:\InvoiceOCRData
+    # Windows OCR box: always C:\InvoiceOCRData (create later).
     if os.getenv("OCR_USE_SERVER_DATA", "").lower() in ("1", "true", "yes"):
+        return c_root
+    if os.name == "nt":
         return c_root
     if c_root.exists():
         return c_root
@@ -124,20 +135,36 @@ def _resolve_data_root():
     return None
 
 
+def _resolve_eval_root(data_root):
+    """Never keep live gold/reports inside the git checkout."""
+    env_eval = os.getenv("EVAL_ROOT", "").strip()
+    if data_root is not None:
+        data_eval = Path(data_root).expanduser() / "eval"
+        if env_eval:
+            p = Path(env_eval).expanduser()
+            if _path_is_inside(p, _REPO_ROOT):
+                return data_eval
+            return p
+        return data_eval
+    if env_eval:
+        p = Path(env_eval).expanduser()
+        if _path_is_inside(p, _REPO_ROOT):
+            return _REPO_ROOT / "eval"
+        return p
+    return _REPO_ROOT / "eval"
+
+
 _DATA_ROOT = _resolve_data_root()
 
-OCR_CACHE_DIR = Path(
-    os.getenv(
-        "OCR_CACHE_DIR",
-        str((_DATA_ROOT / "ocr_cache") if _DATA_ROOT else (_REPO_ROOT / ".ocr_cache")),
+_env_cache = os.getenv("OCR_CACHE_DIR", "").strip()
+if _env_cache and not _path_is_inside(Path(_env_cache).expanduser(), _REPO_ROOT):
+    OCR_CACHE_DIR = Path(_env_cache).expanduser()
+else:
+    OCR_CACHE_DIR = (
+        (_DATA_ROOT / "ocr_cache") if _DATA_ROOT else (_REPO_ROOT / ".ocr_cache")
     )
-).expanduser()
-EVAL_ROOT = Path(
-    os.getenv(
-        "EVAL_ROOT",
-        str((_DATA_ROOT / "eval") if _DATA_ROOT else (_REPO_ROOT / "eval")),
-    )
-).expanduser()
+
+EVAL_ROOT = _resolve_eval_root(_DATA_ROOT)
 
 # Save every /parse upload under EVAL_ROOT/invoices (and pickle under OCR_CACHE_DIR).
 OCR_AUTO_SAVE_INVOICES = os.getenv("OCR_AUTO_SAVE_INVOICES", "true").lower() in (

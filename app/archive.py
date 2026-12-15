@@ -7,14 +7,51 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from .config import EVAL_ROOT, OCR_AUTO_SAVE_INVOICES, OCR_CACHE_DIR
+from .config import EVAL_ROOT, OCR_AUTO_SAVE_INVOICES, OCR_CACHE_DIR, _REPO_ROOT
 from .ocr_engine import Page
+
+
+def seed_eval_from_repo() -> None:
+    """Copy repo eval/gold + eval/reports into EVAL_ROOT if the dest file is missing.
+
+    Repo checkout (apps/InvoiceOCR/eval) is seed-only. Live labels and reports
+    belong next to auto-saved invoices under InvoiceOCRData.
+    """
+    src_root = _REPO_ROOT / "eval"
+    if not src_root.is_dir():
+        return
+    if _path_same(src_root, EVAL_ROOT):
+        return
+    for sub in ("gold", "reports"):
+        src_sub = src_root / sub
+        dest_sub = EVAL_ROOT / sub
+        dest_sub.mkdir(parents=True, exist_ok=True)
+        if not src_sub.is_dir():
+            continue
+        for src in src_sub.iterdir():
+            if not src.is_file():
+                continue
+            dest = dest_sub / src.name
+            if dest.exists():
+                continue
+            try:
+                dest.write_bytes(src.read_bytes())
+            except OSError as exc:
+                print(f"Seed {sub}/{src.name} failed: {exc}")
+
+
+def _path_same(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return str(a).rstrip("\\/") == str(b).rstrip("\\/")
 
 
 def ensure_data_dirs() -> None:
     OCR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     for sub in ("invoices", "gold", "reports"):
         (EVAL_ROOT / sub).mkdir(parents=True, exist_ok=True)
+    seed_eval_from_repo()
 
 
 def _safe_name(filename: Optional[str], ext: str) -> str:

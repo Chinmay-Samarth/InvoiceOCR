@@ -1,7 +1,17 @@
+# Secrets (keep .env.example)
 .env
+.env.*
+!.env.example
+
+# OCR cache / pickles (rebuildable)
 .ocr_cache/
+*.pkl
+
+# Python
 __pycache__/
 *.pyc
+*.pyo
+
+# Eval uploads (keep gold JSON)
 eval/invoices/
 eval/reports/latest_report.json
-*.pkl

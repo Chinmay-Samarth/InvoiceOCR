@@ -59,4 +59,4 @@ Optional one-shot setup:
 scripts\setup_invoiceocr_data.bat
 ```
 
-Then label gold under `eval\gold\`, run `python eval_accuracy.py`, and backup `C:\InvoiceOCRData` weekly. Supplier learning stays in Postgres `suppliers.ocr_memory`.
+Then label gold under `C:\InvoiceOCRData\eval\gold\` (not the app checkout), run `python eval_accuracy.py`, and backup `C:\InvoiceOCRData` weekly. Supplier learning stays in Postgres `suppliers.ocr_memory`.

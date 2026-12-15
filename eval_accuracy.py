@@ -21,6 +21,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.archive import ensure_data_dirs
 from app.config import EVAL_ROOT, OCR_CACHE_DIR
 from app.extractors import extract_all
 from app.ocr_engine import ocr_file
@@ -64,9 +65,7 @@ def _close(a: Optional[float], b: Optional[float], tol: float = MONEY_TOL) -> bo
 
 
 def ensure_dirs() -> None:
-    OCR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    for sub in ("invoices", "gold", "reports"):
-        (EVAL_ROOT / sub).mkdir(parents=True, exist_ok=True)
+    ensure_data_dirs()
 
 
 def cache_key(path: Path) -> Path:
