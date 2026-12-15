@@ -179,15 +179,32 @@ def _render_pdf(path: str, dpi: int) -> List[np.ndarray]:
     return images
 
 
+def _imread_bgr(path: str) -> np.ndarray:
+    """Read an image honoring JPEG/TIFF EXIF orientation (OpenCV does not)."""
+    data = np.fromfile(path, dtype=np.uint8)
+    img = cv2.imdecode(data, 1)
+    if img is None:
+        raise ValueError(f"Could not read image: {path}")
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageOps
+
+        pil = Image.open(BytesIO(data.tobytes()))
+        pil = ImageOps.exif_transpose(pil)
+        if pil is None:
+            return img
+        rgb = np.array(pil.convert("RGB"))
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    except Exception:
+        return img
+
+
 def _load_images(path: str, dpi: int) -> List[np.ndarray]:
     ext = os.path.splitext(path)[1].lower()
     if ext == ".pdf":
         return _render_pdf(path, dpi=dpi)
     if ext in SUPPORTED_IMAGE_EXT:
-        img = cv2.imdecode(np.fromfile(path, dtype=np.uint8), 1)
-        if img is None:
-            raise ValueError(f"Could not read image: {path}")
-        return [img]
+        return [_imread_bgr(path)]
     raise ValueError(f"Unsupported file type: {ext}")
 
 
@@ -314,42 +331,71 @@ def _merge_words(base: List[Word], extra: List[Word]) -> List[Word]:
 
 
 _INVOICE_ORIENT_KW = re.compile(
-    r"(?i)\b(?:tax\s*invoice|invoice|gstin|hsn|taxable|cgst|sgst|igst|"
-    r"quantity|amount|total|bill\s*to|supplier)\b"
+    r"(?i)\b(?:tax\s*invoice|invoice|gstin|gst\s*in|hsn|sac|taxable|"
+    r"cgst|sgst|igst|quantity|qty|amount|total|bill\s*to|ship\s*to|"
+    r"supplier|tax\s*invoice|original\s*for|e-?way)\b"
 )
 
 
-def _score_orientation_words(words: List[Word]) -> float:
+def _score_orientation_words(words: List[Word]) -> tuple:
+    """Return (score, keyword_hits, fraction of boxes that look like upright text)."""
     if not words:
-        return -1.0
+        return (-1.0, 0, 0.0)
     text = " ".join(w.text for w in words)
     hits = len(_INVOICE_ORIENT_KW.findall(text))
-    return len(words) * 0.15 + hits * 8.0
+    n = len(words)
+    wide = 0
+    alpha = 0
+    conf_sum = 0.0
+    for w in words:
+        bw = max(w.x1 - w.x0, 1.0)
+        bh = max(w.y1 - w.y0, 1.0)
+        # Latin/GST tokens are wider than tall when the page is upright
+        if bw >= bh * 1.05:
+            wide += 1
+        if sum(ch.isalpha() for ch in w.text) >= 3:
+            alpha += 1
+        conf_sum += float(w.conf or 0)
+    wide_ratio = wide / float(n)
+    mean_conf = conf_sum / float(n)
+    score = (
+        hits * 14.0
+        + alpha * 0.55
+        + wide_ratio * 10.0
+        + mean_conf * 5.0
+        + min(n, 100) * 0.06
+    )
+    return (score, hits, wide_ratio)
 
 
 def _upright_invoice_image(ocr, img: np.ndarray, max_side: int) -> np.ndarray:
-    """Portrait-upright the page when a landscape scan is rotated sideways.
+    """Rotate 90° CW, 90° CCW, or 180° when that reads as an upright invoice.
 
-    True wide (horizontal layout) invoices stay as-is when they already score
-    well; sideways scans are rotated 90° so extractors see normal rows.
+    Applies to portrait *and* landscape. Phone photos of a page on its side
+    are often tall, so a landscape-only check misses them. A true landscape
+    invoice that is already readable keeps its original orientation.
     """
-    import re as _re  # local; module may not import re at top for this helper
+    probe_side = min(max_side, 1100) if max_side else 1100
 
-    h, w = img.shape[:2]
-    # Only consider landscape pages — portrait is already the common case
-    if w <= h * 1.12:
-        return img
-
-    def probe(candidate: np.ndarray) -> float:
-        small = _limit_image_size(candidate, min(max_side, 1400) if max_side else 1400)
+    def probe(candidate: np.ndarray) -> tuple:
+        small = _limit_image_size(candidate, probe_side)
         return _score_orientation_words(_ocr_numpy_to_words(ocr, small))
 
-    original_score = probe(img)
-    best_score, best_img = original_score, img
-    for rot in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+    best_score, hits, wide_ratio = probe(img)
+    best_img = img
+
+    # Already looks upright — skip the extra OCR passes
+    if hits >= 3 and wide_ratio >= 0.52:
+        return img
+
+    for rot in (
+        cv2.ROTATE_90_CLOCKWISE,
+        cv2.ROTATE_90_COUNTERCLOCKWISE,
+        cv2.ROTATE_180,
+    ):
         rotated = cv2.rotate(img, rot)
-        score = probe(rotated)
-        if score > best_score + 5:
+        score, _, _ = probe(rotated)
+        if score > best_score + 1.5:
             best_score, best_img = score, rotated
     return best_img
 
@@ -411,6 +457,12 @@ def ocr_file(
     pages: List[Page] = []
     try:
         for idx, img in enumerate(images):
+            # Upright first — a sideways A4 photo is tall and would otherwise
+            # be mis-tagged as thermal and skip rotation entirely.
+            try:
+                img = _upright_invoice_image(ocr, img, max_side)
+            except Exception as exc:
+                print(f"OCR orientation check skipped: {exc}")
             thermal_like = _looks_like_thermal_image(img)
             if thermal_like:
                 img = _preprocess_thermal(img)
@@ -418,11 +470,6 @@ def ocr_file(
                 side = max(max_side, 2800) if max_side > 0 else max_side
             else:
                 side = max_side
-                # Sideways landscape scans → rotate to portrait before extractors
-                try:
-                    img = _upright_invoice_image(ocr, img, side)
-                except Exception as exc:
-                    print(f"OCR orientation check skipped: {exc}")
             img = _limit_image_size(img, side)
             words = _ocr_numpy_to_words(ocr, img)
             if do_regions and not thermal_like:
