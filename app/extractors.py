@@ -875,7 +875,27 @@ INV_NUM_BLACKLIST = {
     "e-way", "eway", "bill", "dated", "date", "no", "and",
     "value", "way", "state", "code", "party", "gstin",
     "cash", "memo", "original", "duplicate", "tax", "invoice",
+    "billing", "period", "recipient", "buyer", "original",
+    "number", "num", "inv", "ack", "irn", "page",
 }
+
+# Labels that introduce an invoice / bill number (not e-way / DC / PO).
+_INV_LABEL_RE = re.compile(
+    r"(?i)"
+    r"(?:tax\s*)?inv(?:oice)?\.?\s*(?:no|num|number|#)\.?"
+    r"|invoice\s*(?:#|number)"
+    r"|(?<![A-Za-z])inv\.?\s*no\.?"
+    r"|bill\s*(?:no|number|#)\.?"
+    r"|cash\s*memo(?:\s*no\.?)?"
+    r"|doc(?:ument)?\s*no\.?"
+    r"|voucher\s*no\.?"
+)
+
+_INV_LABEL_SKIP_RE = re.compile(
+    r"(?i)e-?way|ack(?:nowledgement)?|\birn\b|dc\s*no|p\.?o\.?\s*no|"
+    r"order\s*no|gstin|reference\s*no|dispatch|delivery|challan|"
+    r"vehicle|our\s*dc|your\s*dc"
+)
 
 SUPPLIER_NAME_SKIP_RE = re.compile(
     r"^Ack\s*Date|E-Way\s*Bill|Bill\s*Date|Original|Duplicate|Recipient|"
@@ -950,6 +970,183 @@ def _standalone_tokens(lines: List[Line]) -> List[str]:
     return tokens
 
 
+def _clean_inv_candidate(raw: str) -> Optional[str]:
+    """Return a plausible invoice/bill number, or None."""
+    t = (raw or "").strip(" \t.:;|")
+    t = re.sub(r"\s+", "", t)
+    t = re.sub(
+        r"(?i)^(?:(?:tax)?inv(?:oice)?\.?(?:no|num|number|#)?|bill(?:no|number|#)?)\s*[:.\-]*",
+        "",
+        t,
+    )
+    t = re.split(r"(?i)(?=invoice\s*date|\bdated\b|\bdate\b)", t)[0]
+    if re.search(r"(?i)^(?:date|dated)\b", t):
+        return None
+    # Date glued onto a token: 52200248376911-May-26 — not FY 26-27
+    t = re.sub(
+        r"\d{1,2}[-/.](?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[-/.]\d{2,4}$",
+        "",
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = t.strip(".:;/-")
+    if not t or len(t) < 3 or len(t) > 28:
+        return None
+    low = t.lower()
+    if low in INV_NUM_BLACKLIST:
+        return None
+    if re.fullmatch(r"[A-Za-z][A-Za-z-]*", t):
+        return None
+    if DATE_RE.fullmatch(t) or DATE_RE.search(t) and not re.search(r"[A-Za-z].*\d", t):
+        return None
+    if GSTIN_RE.search(t.upper()):
+        return None
+    if re.fullmatch(r"[0-9a-f]{16,}", t, re.I):  # IRN fragment
+        return None
+    if re.search(r",\d{2,3}(?:\.\d+)?$", t):  # money 1,51,725.00
+        return None
+    if not re.search(r"\d", t):
+        return None
+    return t
+
+
+def _inv_num_score(cand: str, *, how: str, page: Page, word: Optional[Word] = None) -> float:
+    score = 0.0
+    if how == "below":
+        score += 55
+    elif how == "right":
+        score += 48
+    elif how == "same_word":
+        score += 50
+    elif how == "same_line":
+        score += 42
+    elif how == "regex":
+        score += 28
+    elif how == "top_right":
+        score += 18
+    # Typical Indian GST numbers: C/26-27/297, SRE/4952, IP-009/26-27
+    if re.search(r"\d{2}-\d{2}", cand) or "/" in cand:
+        score += 22
+    if re.search(r"(?i)\b(?:inv|gst|in)-\d", cand):
+        score += 12
+    # 12-digit e-way bills — keep only if nothing better exists
+    if re.fullmatch(r"\d{12}", cand):
+        score -= 25
+    if re.fullmatch(r"\d{15,}", cand):  # ack no
+        score -= 40
+    if word is not None and page.width:
+        if word.cy <= page.height * 0.42:
+            score += 8
+        if word.cx >= page.width * 0.45:
+            score += 6
+    return score
+
+
+def find_invoice_number(pages: List[Page]) -> str:
+    """Search every page: labelled cells, values under/right of the label, then patterns.
+
+    Tally/GST layouts put Invoice No. in the top-right with the value on the next
+    line; e-way bill numbers sit in the next column and must not win.
+    """
+    if not pages:
+        return ""
+    scored: List[tuple] = []
+
+    def add(cand: Optional[str], how: str, page: Page, word: Optional[Word] = None) -> None:
+        cleaned = _clean_inv_candidate(cand or "")
+        if not cleaned:
+            return
+        scored.append((_inv_num_score(cleaned, how=how, page=page, word=word), cleaned))
+
+    for page in pages:
+        words = [w for ln in page.lines for w in ln.words]
+        labels: List[Word] = []
+        for w in words:
+            if _INV_LABEL_SKIP_RE.search(w.text) and not re.search(
+                r"(?i)inv(?:oice)?", w.text
+            ):
+                continue
+            if _INV_LABEL_RE.search(w.text):
+                # "y Bill No.8616…" is a chopped e-way label, not Invoice No.
+                if re.search(r"(?i)bill\s*no", w.text) and not re.search(
+                    r"(?i)inv", w.text
+                ):
+                    if re.search(r"e-?way|\d{12}", w.text, re.I):
+                        continue
+                labels.append(w)
+
+        for lab in labels:
+            # Value glued onto the label token: "Inv. No.: 26GSTPRY-926"
+            m = _INV_LABEL_RE.search(lab.text)
+            if m:
+                add(lab.text[m.end():], "same_word", page, lab)
+
+            lab_h = max(lab.y1 - lab.y0, 10.0)
+            align = max(page.width * 0.07, 48.0)
+
+            for w in words:
+                if w is lab:
+                    continue
+                if _INV_LABEL_RE.search(w.text) or _INV_LABEL_SKIP_RE.search(w.text):
+                    continue
+                # Same line, to the right of the label (not the e-way column)
+                if abs(w.cy - lab.cy) <= max(lab_h * 0.7, 14) and w.x0 >= lab.x1 - 8:
+                    # Prefer the nearest right-hand token
+                    if w.x0 - lab.x1 < page.width * 0.22:
+                        add(w.text.split()[0], "right", page, w)
+                # Directly under the Invoice No. column
+                if lab.y1 - 6 <= w.y0 <= lab.y1 + 5.5 * lab_h:
+                    if abs(w.cx - lab.cx) <= align:
+                        add(w.text.split()[0], "below", page, w)
+
+            # Remainder of the label's line after the label text
+            for ln in page.lines:
+                if not any(x is lab for x in ln.words):
+                    continue
+                after = []
+                seen_lab = False
+                for w in ln.words:
+                    if w is lab:
+                        seen_lab = True
+                        continue
+                    if not seen_lab:
+                        continue
+                    if _INV_LABEL_SKIP_RE.search(w.text):
+                        break  # e-Way Bill No. starts the next column
+                    after.append(w.text)
+                if after:
+                    add("".join(after[:2]), "same_line", page, lab)
+                break
+
+        # Whole-page regex (covers "Inv. No.: 26GSTPRY-926" anywhere)
+        blob = page.text
+        for m in re.finditer(
+            r"(?i)(?:(?:tax\s*)?inv(?:oice)?\.?\s*(?:no|num|number|#)\.?"
+            r"|bill\s*(?:no|number|#)\.?)\s*[:.\-]?\s*"
+            r"([A-Z0-9][A-Z0-9/_-]{2,28})",
+            blob,
+        ):
+            # Skip e-way / ack context immediately before the match
+            start = max(0, m.start() - 18)
+            ctx = blob[start:m.start()].lower()
+            if re.search(r"e-?way|ack(?:no)?|irn|dc\s*$", ctx):
+                continue
+            add(m.group(1), "regex", page)
+
+        # Top-right tokens that already look like GST invoice numbers
+        for w in words:
+            if w.cy > page.height * 0.38 or w.cx < page.width * 0.48:
+                continue
+            tok = w.text.split()[0]
+            if re.search(r"\d{2}-\d{2}|[A-Z]{1,5}[/-]\d", tok):
+                add(tok, "top_right", page, w)
+
+    if not scored:
+        return ""
+    scored.sort(key=lambda kv: kv[0], reverse=True)
+    return scored[0][1]
+
+
 def extract_invoice(pages: List[Page], result: InvoiceResult) -> None:
     page = pages[0]
     lines = _all_lines(pages)
@@ -965,60 +1162,7 @@ def extract_invoice(pages: List[Page], result: InvoiceResult) -> None:
         if len(hex_chars) >= 64:
             inv.irn = hex_chars[:64].lower()
 
-    # --- invoice number: value on the label line, else the word right below
-    label_re = re.compile(
-        r"INVOICE\.?\s*No\.?|invoice\s*no\.?|invoice\s*#|inv\s*no\.?|"
-        r"bill\s*no\.?|cash\s*memo(?:\s*no\.?)?|\bcm\s*/?\s*no\.?|\bcm\s*#|"
-        r"doc(?:ument)?\s*no\.?|voucher\s*no\.?",
-        re.IGNORECASE,
-    )
-
-    def _candidate_from_tail(tail: str) -> Optional[str]:
-        tail = re.sub(r"^\s*[.:|&-]+", " ", tail)
-        m = re.search(r"([A-Za-z0-9][A-Za-z0-9/_-]{2,})", tail)
-        if m:
-            cand = m.group(1).strip(".:")
-            if cand.lower() not in INV_NUM_BLACKLIST and not re.fullmatch(r"[a-zA-Z-]+", cand):
-                return cand
-        m = re.search(r"\b(\d{2,6})\b", tail)
-        if m:
-            return m.group(1)
-        return None
-
-    for ln in lines:
-        if label_re.search(ln.text):
-            cand = _candidate_from_tail(label_re.split(ln.text)[-1])
-            if cand:
-                inv.number = cand
-                break
-
-    if not inv.number:
-        # find the label word, then the value word directly below it
-        label_word: Optional[Word] = None
-        for ln in page.lines:
-            for w in ln.words:
-                if label_re.search(w.text):
-                    label_word = w
-                    break
-            if label_word:
-                break
-        if label_word:
-            below = [
-                w for ln in page.lines for w in ln.words
-                if label_word.y1 - 5 < w.y0 < label_word.y1 + 4 * label_word.height
-                and abs(w.cx - label_word.cx) < page.width * 0.15
-                and re.search(r"\d", w.text)
-            ]
-            if below:
-                below.sort(key=lambda w: w.y0)
-                blob = below[0].text.strip(" .:")
-                # the value may be OCR-merged with neighbours; if a shorter
-                # standalone token elsewhere is a prefix of it, prefer that
-                best = ""
-                for tok in _standalone_tokens(lines):
-                    if tok != blob and blob.startswith(tok) and len(tok) > len(best):
-                        best = tok
-                inv.number = best or blob.split()[0]
+    inv.number = find_invoice_number(pages) or inv.number
 
     # --- invoice date: prefer an explicitly labelled date line
     date_label_re = re.compile(
@@ -1077,6 +1221,10 @@ HEADER_TOKENS = {
     "packing": [
         r"pack(?:ing|aging)|p\s*&\s*f|p\.?\s*&?\s*f\.?|forwarding",
         None,
+    ],
+    "freight": [
+        r"fr(?:ie|ei)ght|shipping\s*ch|transport(?:ation)?\s*ch",
+        r"\bfreight\b|\bfrieght\b|\bshipping\b",
     ],
     "amount": [
         r"taxable|value",
@@ -1704,7 +1852,10 @@ CHARGE_LABEL_RE = re.compile(
     r"|packing\s*&\s*forwarding"
     r"|p\s*&\s*f\b|p\.?\s*&?\s*f\.?(?:\s*charges?)?"
     r"|forwarding\s*charges?"
-    r"|freight(?:\s*charges?)?"
+    r"|fr(?:ie|ei)ght(?:\s*charges?)?"
+    r"|shipping\s*charges?"
+    r"|transport(?:ation)?\s*charges?"
+    r"|delivery\s*charges?"
     r"|cartage(?:\s*charges?)?"
     r"|labour\s*charges?"
     r"|other\s*charges?"
@@ -1793,8 +1944,14 @@ def _extract_charge_items_from_lines(lines: List[Line]) -> List[LineItem]:
             desc = "Packaging Charges"
         elif "labour" in low:
             desc = "Labour Charges"
-        elif "freight" in low:
+        elif re.search(r"fr(?:ie|ei)ght", low):
             desc = "Freight"
+        elif "shipping" in low:
+            desc = "Shipping Charges"
+        elif "transport" in low:
+            desc = "Transport Charges"
+        elif "delivery" in low:
+            desc = "Delivery Charges"
         elif "cartage" in low:
             desc = "Cartage"
         elif "forwarding" in low:
@@ -1982,31 +2139,43 @@ def extract_line_items(
         cleaned.append(ch)
         existing.add(key)
 
-    # Packing / P&F as a *column* on each item row → one summed line (qty 1)
-    if col_x and "packing" in col_x and last_page_for_header is not None:
-        pack_total = 0.0
-        pack_x = float(col_x["packing"])
+    # Packing / freight / shipping as a *column* on each item row → one line (qty 1)
+    if col_x and last_page_for_header is not None:
+        col_charge_specs = []
+        if "packing" in col_x:
+            col_charge_specs.append(
+                ("packing", "Packing Charges", ("pack", "p&f", "forward"))
+            )
+        if "freight" in col_x:
+            col_charge_specs.append(
+                ("freight", "Freight", ("freight", "frieght", "ship", "transport"))
+            )
         page = last_page_for_header
         start = (last_header_idx or 0) + 1
-        for ln in page.lines[start:]:
-            if _is_table_end(ln) or _TAX_ROW_RE.search(ln.text):
-                break
-            for w in ln.words:
-                if abs(w.cx - pack_x) > max(page.width * 0.05, 40):
-                    continue
-                for v in _values_in_token(w.text, "amount") or cell_numbers(w.text):
-                    if v > 0 and not _is_gst_percent(v) and v < 1_000_000:
-                        pack_total += float(v)
-        pack_total = round(pack_total, 2)
-        if pack_total > 0:
+        for role, label, keys in col_charge_specs:
+            col_total = 0.0
+            col_x_pos = float(col_x[role])
+            for ln in page.lines[start:]:
+                if _is_table_end(ln) or _TAX_ROW_RE.search(ln.text):
+                    break
+                for w in ln.words:
+                    if abs(w.cx - col_x_pos) > max(page.width * 0.05, 40):
+                        continue
+                    for v in _values_in_token(w.text, "amount") or cell_numbers(w.text):
+                        if v > 0 and not _is_gst_percent(v) and v < 1_000_000:
+                            col_total += float(v)
+            col_total = round(col_total, 2)
+            if col_total <= 0:
+                continue
             existing = {_charge_key(it.description) for it in cleaned}
-            if not any("pack" in e or "p&f" in e or "forward" in e for e in existing):
-                cleaned.append(_normalize_charge_item(LineItem(
-                    description="Packing Charges",
-                    quantity=1.0,
-                    unit_price=pack_total,
-                    total=pack_total,
-                )))
+            if any(any(k in e for k in keys) for e in existing):
+                continue
+            cleaned.append(_normalize_charge_item(LineItem(
+                description=label,
+                quantity=1.0,
+                unit_price=col_total,
+                total=col_total,
+            )))
 
     result.line_items = cleaned
 

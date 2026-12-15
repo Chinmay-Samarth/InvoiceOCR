@@ -15,6 +15,7 @@ from .extractors import (
     STATE_CODES,
     amounts_in,
     cell_numbers,
+    find_invoice_number,
     is_bad_supplier_name,
     parse_amount,
 )
@@ -1248,6 +1249,9 @@ def extract_thermal(pages: List[Page], doc_type: str) -> InvoiceResult:
     result.ocr_confidence = round(
         sum(p.mean_confidence() for p in pages) / len(pages), 3
     )
+    found = find_invoice_number(pages)
+    if found:
+        result.invoice.number = found
     if not result.line_items and not result.totals.total_amount:
         result.warnings.append("thermal extract: few fields found — review recommended")
     from .validate import finalize_result
