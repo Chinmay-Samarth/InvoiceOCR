@@ -1159,13 +1159,13 @@ _ELEC_COMPACT_NEEDLES = (
     ("current", ("currentbillamount",)),
     ("chg_arr", ("chargesandarrears",)),
     ("tariff_tax", ("tariffrevisionarrearstax", "revisionarrearstax", "arrearstax")),
-    ("tariff_arr", ("tariffrevisionarrears", "revisionarrears")),
+    ("tariff_arr", ("tariffrevisionarrears", "revisionarrears", "rvisinarrears")),
     ("late", ("latepaymentcharge",)),
     ("trueup_tax", ("trueupchargestax", "trueupchargestax")),
     ("trueup", ("trueupcharges", "trueupcharge")),
     ("round", ("billrounding", "roundingadjustment", "adjustment")),
     ("net", ("netpayable",)),
-    ("iod", ("interestonisd", "interestonasd", "iod")),
+    ("iod", ("interestonisd", "interestonasd")),
     ("tds", ("tdsoniod",)),
     ("elec_tax", ("electricitytax",)),
     ("fixed", ("fixedcharges",)),
@@ -1249,22 +1249,24 @@ def _elec_rightmost_amount(ln: Line, page_width: float) -> Optional[float]:
     return nums[-1] if nums else None
 
 
+_ELEC_GENERIC_KEYS = frozenset({"tax", "arrears", "round"})
+
+
 def _match_elec_row(text: str):
     t = text or ""
     compact = _elec_compact(t)
     by_key = {spec[0]: spec for spec in _ELEC_DETAIL_ROWS}
-    for spec in _ELEC_DETAIL_ROWS:
-        _key, pat, _label, _neg, _tax, _skip = spec
-        if re.search(pat, t, re.IGNORECASE):
-            return spec
-    # Glued OCR: TaRevisionArrearsTax, Intereston Tax, FY25TrueupCharges
-    for key, needles in _ELEC_COMPACT_NEEDLES:
-        spec = by_key.get(key)
-        if not spec:
-            continue
-        for needle in needles:
-            if needle and needle in compact:
-                # Generic "tax" / "arrears" must not steal longer rows
+
+    def _from_needles(include_generic: bool) -> Optional[tuple]:
+        for key, needles in _ELEC_COMPACT_NEEDLES:
+            if (key in _ELEC_GENERIC_KEYS) != include_generic:
+                continue
+            spec = by_key.get(key)
+            if not spec:
+                continue
+            for needle in needles:
+                if not needle or needle not in compact:
+                    continue
                 if key == "tax" and any(
                     n in compact
                     for n in (
@@ -1272,6 +1274,7 @@ def _match_elec_row(text: str):
                         "arrearstax",
                         "trueupchargestax",
                         "electricitytax",
+                        "revisionarrearstax",
                     )
                 ):
                     continue
@@ -1281,7 +1284,12 @@ def _match_elec_row(text: str):
                     or "rp" in compact
                     or any(
                         n in compact
-                        for n in ("revisionarrears", "arrearstax", "chargesandarrears")
+                        for n in (
+                            "revisionarrears",
+                            "arrearstax",
+                            "chargesandarrears",
+                            "rvisinarrears",
+                        )
                     )
                 ):
                     continue
@@ -1292,11 +1300,41 @@ def _match_elec_row(text: str):
                 if key == "round" and ("fuel" in compact or "trueup" in compact):
                     continue
                 return spec
-    # Heavily damaged "Tariff Revision Arrears …"
-    if "arrears" in compact and "tax" in compact:
+        return None
+
+    # Specific compact labels first so "Arrears Tax" is not stolen by \barrears\b
+    # after spacing repair splits TaRevisionArrearsTax → "Arrears Tax".
+    hit = _from_needles(include_generic=False)
+    if hit:
+        return hit
+
+    for spec in _ELEC_DETAIL_ROWS:
+        key, pat, _label, _neg, _tax, _skip = spec
+        if key in _ELEC_GENERIC_KEYS:
+            continue
+        if re.search(pat, t, re.IGNORECASE):
+            return spec
+
+    if re.search(r"(?i)r[e]?vis[io]*n\s*arrears\s*tax", t) or "arrearstax" in compact:
         return by_key.get("tariff_tax")
-    if "arrears" in compact and re.search(r"r[e]?v|rp\d", compact):
+    if re.search(r"(?i)r[e]?vis[io]*n\s*arrears", t) or (
+        "arrears" in compact and re.search(r"r[e]?v|rp\d", compact)
+    ):
         return by_key.get("tariff_arr")
+
+    hit = _from_needles(include_generic=True)
+    if hit:
+        return hit
+    for spec in _ELEC_DETAIL_ROWS:
+        key, pat, _label, _neg, _tax, _skip = spec
+        if key not in _ELEC_GENERIC_KEYS:
+            continue
+        if key == "arrears" and re.search(r"(?i)revision|rvisin|true\s*up|tax", t):
+            continue
+        if key == "tax" and re.search(r"(?i)arrears|true\s*up|interest|revision", t):
+            continue
+        if re.search(pat, t, re.IGNORECASE):
+            return spec
     return None
 
 

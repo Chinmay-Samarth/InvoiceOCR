@@ -1475,6 +1475,26 @@ def _match_header_words(words: List[Word]) -> Optional[dict]:
         return found
     if "description" in found and "rate" in found and len(found) >= 3:
         return found
+    # Labour / jobwork headers often OCR "Product" + "Name" as two boxes, or
+    # lose the title entirely (SI | SAC | Qty | Rate | Taxable).
+    if "description" not in found and words:
+        used = {id(w) for w in found.values()}
+        leftover = [w for w in ordered if id(w) not in used]
+        title = next(
+            (
+                w for w in leftover
+                if re.search(r"(?i)product|item|desc|particular|name", w.text)
+            ),
+            leftover[0] if leftover else None,
+        )
+        if title is not None:
+            found["description"] = title
+    if "description" in found and "amount" in found and len(found) >= 2:
+        return found
+    if "description" in found and "rate" in found and len(found) >= 3:
+        return found
+    if "qty" in found and "amount" in found and ("rate" in found or "hsn" in found):
+        return found
     return None
 
 
@@ -1562,6 +1582,7 @@ def _is_table_end(ln: Line) -> bool:
         r"total\s*(?:cgst|sgst|igst|utgst|tax|gst)|"
         r"add\s*:?\s*(?:cgst|sgst|igst|utgst)|"
         r"gst\s*%|hsn\s*/?\s*sac.*taxable|"
+        r"\b(?:cgst|sgst|igst|utgst)\s*tax\s*@|"
         r"\brcm\b|in\s*words?|declaration|precaution|precation|"
         r"terms\s*(?:and|&)\s*conditions",
         t, re.IGNORECASE,
@@ -1688,7 +1709,9 @@ def _extract_line_items_from_page(
                 r"(?:qty|quantity|rate|amount)",
                 ln.text,
             ):
-                break
+                # Do not abort the goods table — a wrap line that looks like tax
+                # used to drop every remaining Hanuman / Balambiga item.
+                continue
         # skip handwriting / stamp noise (low recognition confidence)
         confs = [w.conf for w in ln.words]
         if confs and sum(confs) / len(confs) < 0.45:
@@ -2525,6 +2548,60 @@ def _row_looks_like_goods_line(ln: Line) -> bool:
     return False
 
 
+_SAC_JOBWORK_RE = re.compile(r"\b9988\d{2}\b")
+
+
+def _extract_sac_jobwork_fallback(pages: List[Page]) -> List[LineItem]:
+    """Labour invoices (Hanuman, Balambiga): SAC 9988 + qty × rate = amount."""
+    items: List[LineItem] = []
+    for page in pages or []:
+        for ln in page.lines:
+            if not _SAC_JOBWORK_RE.search(ln.text or ""):
+                continue
+            if _is_table_end(ln) or (
+                _TAX_ROW_RE.search(ln.text) and not _row_looks_like_goods_line(ln)
+            ):
+                continue
+            nums = [v for v in cell_numbers(ln.text) if v and v > 0]
+            qty = rate = amount = 0.0
+            exploded = _explode_qty_rate_amount(ln.text)
+            if exploded:
+                qty, rate, amount = exploded
+            else:
+                best = None
+                for q in nums:
+                    for r in nums:
+                        if q == r or r > 5000:
+                            continue
+                        for a in nums:
+                            if a <= r or a == q:
+                                continue
+                            if _close_money(q * r, a):
+                                score = (a, -abs(q * r - a), -r)
+                                if best is None or score > best[0]:
+                                    best = (score, q, r, a)
+                if best:
+                    _, qty, rate, amount = best
+            if not (amount > 0 and ((qty > 0 and rate > 0) or amount >= 1)):
+                continue
+            desc = _SAC_JOBWORK_RE.sub(" ", ln.text)
+            desc = re.sub(
+                r"(?i)\d[\d,]*\.?\d*\s*(?:kgs?|nos?|pcs|units?)?",
+                " ",
+                desc,
+            )
+            desc = _clean_item_description(desc)
+            if not desc or len(desc) < 3:
+                continue
+            items.append(LineItem(
+                description=desc,
+                quantity=float(qty or 1.0),
+                unit_price=float(rate or amount),
+                total=float(amount),
+            ))
+    return items
+
+
 def extract_line_items(
     pages: List[Page],
     result: InvoiceResult,
@@ -2588,6 +2665,12 @@ def extract_line_items(
         cleaned,
         expected_rows if expected_rows > 0 else None,
     )
+    if not cleaned:
+        for it in _extract_sac_jobwork_fallback(pages):
+            it.description = _clean_item_description(it.description)
+            it = _normalize_amount_only_item(it)
+            if _line_item_acceptable(it):
+                cleaned.append(it)
 
     # Post-pass: packing/handling/freight often sit after the item grid
     existing = {_charge_key(it.description) for it in cleaned}

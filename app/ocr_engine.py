@@ -490,23 +490,31 @@ _ELEC_OCR_HINT = re.compile(
 
 
 def _electricity_table_pass(ocr, img: np.ndarray, words: List[Word]) -> List[Word]:
-    """Re-OCR the right-hand 'Your Detailed Bill' table at higher scale."""
+    """Re-OCR the 'Your Detailed Bill' table at higher scale."""
     text = " ".join(w.text for w in words)
     if not _ELEC_OCR_HINT.search(text):
         return words
     h, w = img.shape[:2]
     if h < 80 or w < 80:
         return words
-    x0 = int(w * 0.34)
-    y0 = int(h * 0.36)
+    bill_y = None
+    demand_y = None
+    for word in words:
+        t = word.text or ""
+        if re.search(r"(?i)your\s*detailed\s*bill|detailed\s*bill", t):
+            bill_y = min(bill_y, word.y0) if bill_y is not None else word.y0
+        if re.search(r"(?i)demand\s*charges", t):
+            demand_y = min(demand_y, word.y0) if demand_y is not None else word.y0
+    y0 = int(max((bill_y if bill_y is not None else demand_y or h * 0.36) - 8, 0))
+    x0 = int(w * 0.12)
     crop = img[y0:h, x0:w]
     if crop.size == 0:
         return words
     ch, cw = crop.shape[:2]
     long = max(ch, cw)
     scale = 1.0
-    if long < 1800:
-        scale = 1800.0 / float(long)
+    if long < 2200:
+        scale = 2200.0 / float(long)
         crop = cv2.resize(
             crop,
             (int(cw * scale), int(ch * scale)),
