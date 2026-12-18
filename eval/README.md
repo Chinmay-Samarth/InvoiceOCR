@@ -39,9 +39,12 @@ python eval_accuracy.py --bootstrap-gold
 ## Run accuracy
 
 ```bat
-python eval_accuracy.py
-python eval_accuracy.py --write-baseline
+python eval_accuracy.py --from-cache
+python eval_accuracy.py --from-cache --write-baseline
 ```
+
+`--from-cache` also scores invoices that only exist as `ocr_cache\*.pkl` (with a
+gold file), so the whole gold set is scored even when `eval\invoices` is partial.
 
 Pickles are reused from `OCR_CACHE_DIR`. Delete a `.pkl` only when OCR engine settings (DPI/model) change—not when extractors change.
 

@@ -114,21 +114,24 @@ def list_invoices(explicit: List[str], from_cache: bool = False) -> List[Path]:
         return [Path(p) for p in explicit]
     inv_dir = EVAL_ROOT / "invoices"
     exts = {".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
+    found: List[Path] = []
     if inv_dir.is_dir():
         found = sorted(
             p for p in inv_dir.iterdir()
             if p.is_file() and p.suffix.lower() in exts
         )
-        if found:
-            return found
     if from_cache and OCR_CACHE_DIR.is_dir():
-        # Score against pickles when invoice binaries are not on this machine
-        stubs = []
+        # Also score pickles whose invoice binary is not on this machine
+        have = {p.name for p in found}
         for pkl in sorted(OCR_CACHE_DIR.glob("*.pkl")):
             name = pkl.name[: -len(".pkl")]
-            stubs.append(Path(name))
-        return stubs
-    return []
+            if name in have:
+                continue
+            stub = Path(name)
+            if found and not gold_path_for(stub).is_file():
+                continue
+            found.append(stub)
+    return found
 
 
 def score_one(pred: dict, gold: dict) -> Dict[str, Any]:

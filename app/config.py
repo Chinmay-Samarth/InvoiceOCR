@@ -179,6 +179,12 @@ OCR_REGION_PASSES = os.getenv("OCR_REGION_PASSES", "false").lower() in (
 OCR_HEADER_CROP_FRAC = float(os.getenv("OCR_HEADER_CROP_FRAC", "0.25"))
 OCR_TOTALS_CROP_FRAC = float(os.getenv("OCR_TOTALS_CROP_FRAC", "0.30"))
 
+# Re-read a dense item table at ~2x in tiles when its header row was missed
+# (wide/landscape mill invoices). Only runs on pages that need it (~+60s on 1 CPU).
+OCR_TABLE_ZOOM = os.getenv("OCR_TABLE_ZOOM", "true").lower() in (
+    "1", "true", "yes",
+)
+
 
 def _pin_cpu_threads() -> None:
     """Must run before Paddle is imported, or it grabs every core.

@@ -50,6 +50,18 @@ FUEL_KW = re.compile(
     r"\brate\b|\bproduct\b|\bvoluse\b|\bvech?no\b"
     r")"
 )
+# Same signals without the generic "rate" / "product" words, which every
+# wide GST item-table header also prints.
+FUEL_STRONG_KW = re.compile(
+    r"(?i)(?:"
+    r"\b(?:nozzle|bay\s*no|bayno|rate\s*/?\s*ltr|volume\s*\(?\s*l|"
+    r"fcc\s*id|petrol|diesel|ebms|pine\s*labs|fip\s*no|"
+    r"bharat\s*petroleum|indianoil|bpcl|iocl|preset\s*(?:type|value)|"
+    r"txn\s*id|receipt\s*no|rate\s*rs\s*/?\s*l|volume\s*l|"
+    r"amount\s*rs|petro\s*services|iocl\s*dealer|attendant)\b|"
+    r"rate\s*/?\s*ltr|vol(?:ume|use)|nozzle|bay\s*no|\bvoluse\b|\bvech?no\b"
+    r")"
+)
 RESTAURANT_KW = re.compile(
     r"(?i)\b(?:"
     r"particulars|kot\s*nos?|tbl\s*#|t\.?\s*no\.?|emp\.?\s*no|"
@@ -81,7 +93,8 @@ ELECTRICITY_KW = re.compile(
     r")"
 )
 _BESCOM_BILL_RE = re.compile(
-    r"(?i)(?:bescom|bangalore\s*electricity\s*supply).{0,80}"
+    r"(?i)bangalore\s*electricity\s*supply\s*company|"
+    r"(?:bescom|bangalore\s*electricity\s*supply).{0,80}"
     r"(?:gstin|your\s*detailed\s*bill|demand\s*charges|rr\s*no)|"
     r"(?:your\s*detailed\s*bill|demand\s*charges).{0,40}amount\s*\(?\s*rs"
 )
@@ -148,7 +161,7 @@ def classify_document(pages: List[Page]) -> str:
     blob = _all_text(pages)
     geom = _geometry_thermal_hint(pages)
 
-    fuel = _score(blob, FUEL_KW)
+    fuel = _score(blob, FUEL_KW) if geom else _score(blob, FUEL_STRONG_KW)
     rest = _score(blob, RESTAURANT_KW)
     util = _score(blob, UTILITY_KW)
     elec = _score(blob, ELECTRICITY_KW)

@@ -22,7 +22,7 @@ GSTIN_RE = re.compile(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z][Z2][0-9A-Z])\b")
 PAN_RE = re.compile(r"\b([A-Z]{5}\d{4}[A-Z])\b")
 IFSC_RE = re.compile(r"\b([A-Z]{4}0[A-Z0-9]{6})\b")
 EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
-PHONE_RE = re.compile(r"(?<!\d)(?:\+91[\s-]?)?(0?\d{10}|0\d{2,4}[\s-]\d{6,8})(?!\d)")
+PHONE_RE = re.compile(r"(?<![\dA-Za-z])(?:\+91[\s-]?)?(0?\d{10}|0\d{2,4}[\s-]\d{6,8})(?!\d)")
 AMOUNT_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+\.\d{1,2})(?!\d)")
 # Longest match first. Indian lakhs (1,51,725.00) must win over a truncated
 # 51,725.00 — that truncation was copied into the line amount and then used
@@ -80,6 +80,99 @@ DOC_NOISE_RE = re.compile(
     r"\(original\b|proforma",
     re.IGNORECASE,
 )
+
+# Header/footer a browser adds when a PDF is printed from a web viewer.
+PRINT_CHROME_RE = re.compile(
+    r"(?i)about\s*:\s*blank|^\s*\d{1,2}/\d{1,2}/\d{2,4},?\s*\d{1,2}[:.]\d{2}\s*(?:am|pm)?\b|"
+    r"^\s*page\s*\d+\s*(?:of|/)\s*\d+\s*$|^\s*\d+\s*/\s*\d+\s*$|blob:https?://"
+)
+
+_GSTIN_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def gstin_checksum_ok(gstin: str) -> bool:
+    """GSTIN mod-36 check digit (15th char)."""
+    g = re.sub(r"[^A-Z0-9]", "", (gstin or "").upper())
+    if len(g) != 15:
+        return False
+    total = 0
+    for i, ch in enumerate(g[:14]):
+        v = _GSTIN_CHARS.find(ch)
+        if v < 0:
+            return False
+        p = v * (2 if i % 2 else 1)
+        total += p // 36 + p % 36
+    return _GSTIN_CHARS[(36 - total % 36) % 36] == g[14]
+
+
+_GSTIN_LOOSE_RE = re.compile(
+    r"(?<![A-Z0-9])([0-9OIL]{2}[A-Z0-9]{5}[0-9OILSBZG]{4}[A-Z0-9]{2}[Z2][A-Z0-9])(?![A-Z0-9])"
+)
+_TO_DIGIT = str.maketrans({"O": "0", "I": "1", "L": "1", "S": "5", "B": "8", "Z": "2", "G": "6"})
+_TO_LETTER = str.maketrans({"0": "O", "1": "I", "5": "S", "8": "B", "2": "Z", "6": "G"})
+
+
+def _coerce_gstin(raw: str) -> str:
+    """Fix OCR letter/digit swaps by GSTIN slot type; '' unless checksum passes."""
+    g = re.sub(r"[^A-Z0-9]", "", (raw or "").upper())
+    if len(g) != 15:
+        return ""
+    fixed = (
+        g[0:2].translate(_TO_DIGIT)
+        + g[2:7].translate(_TO_LETTER)
+        + g[7:11].translate(_TO_DIGIT)
+        + g[11].translate(_TO_LETTER)
+        + g[12]
+        + "Z"
+        + g[14]
+    )
+    return fixed if gstin_checksum_ok(fixed) else ""
+
+
+def gstins_in(text: str) -> List[str]:
+    """Strict GSTIN matches plus checksum-verified OCR repairs, in page order."""
+    up = (text or "").upper()
+    out: List[str] = []
+    for m in _GSTIN_LOOSE_RE.finditer(up):
+        raw = m.group(1)
+        if gstin_checksum_ok(raw):
+            cand = raw
+        else:
+            cand = _coerce_gstin(raw) or (raw if GSTIN_RE.fullmatch(raw) else "")
+        if cand:
+            out.append(cand)
+    for g in GSTIN_RE.findall(up):
+        if g not in out:
+            out.append(g)
+    return out
+
+
+# PAN 4th char = holder type. For non-individual holders the 5th char is the
+# first letter of the registered name (Metlok → AADC*M*, Hindalco → AAAC*H*).
+_PAN_NAME_INITIAL_TYPES = set("CFTABLGJ")
+_NAME_LEADING_NOISE_RE = re.compile(
+    r"(?i)^(?:m\s*/\s*s\.?|messrs\.?|the)\s+"
+)
+
+
+def pan_name_initial(gstin: str) -> str:
+    g = re.sub(r"[^A-Z0-9]", "", (gstin or "").upper())
+    if len(g) < 12 or g[5] not in _PAN_NAME_INITIAL_TYPES:
+        return ""
+    ch = g[6]
+    return ch if ch.isalpha() else ""
+
+
+def name_matches_pan_initial(name: str, gstin: str) -> Optional[bool]:
+    """None when GSTIN cannot tell; else whether the name starts with the PAN initial."""
+    initial = pan_name_initial(gstin)
+    if not initial:
+        return None
+    t = _NAME_LEADING_NOISE_RE.sub("", (name or "").strip())
+    first = next((c for c in t if c.isalpha()), "")
+    if not first:
+        return None
+    return first.upper() == initial
 
 
 def parse_amount(s: str) -> Optional[float]:
@@ -479,6 +572,8 @@ def is_bad_supplier_name(name: str) -> bool:
         return True
     if is_own_company_name(t):
         return True
+    if PRINT_CHROME_RE.search(t):
+        return True
     # Emails / URLs are never a trading name (common Tally header mistake)
     if EMAIL_RE.search(t) or "@" in t:
         return True
@@ -489,6 +584,11 @@ def is_bad_supplier_name(name: str) -> bool:
     if SUPPLIER_NAME_SKIP_RE.search(t):
         return True
     if SUPPLIER_NAME_META_RE.search(t):
+        return True
+    # Glued OCR like "INVOICEno12321" (no word break after invoice)
+    if re.search(r"(?i)^(?:tax\s*)?invoices?(?:\s*no|no)\s*[:.#-]?\s*\S*$", t):
+        return True
+    if re.search(r"(?i)invoiceno\d", t) and not COMPANY_HINT_RE.search(t):
         return True
     if re.search(r"(?i)\b(?:billed\s*to|bill\s*to|ship(?:ped)?\s*to|consignee)\b", t):
         return True
@@ -558,7 +658,7 @@ def _normalize_supplier_name(name: str) -> str:
     # Strip emails / phones glued onto the name line
     t = EMAIL_RE.sub(" ", t)
     t = re.sub(
-        r"(?i)\b(?:invoice\s*no\.?|dated|delivery\s*note|mode[/ ]*terms|"
+        r"(?i)\b(?:invoice\s*no\.?|invoiceno|inv\.?\s*no\.?|dated|delivery\s*note|mode[/ ]*terms|"
         r"reference\s*no\.?|buyer's?\s*order|dispatch).*$",
         " ",
         t,
@@ -577,11 +677,28 @@ def _line_median_height(ln: Line) -> float:
     return float(hs[len(hs) // 2])
 
 
-def _score_supplier_name_candidate(cand: str, ln: Line, page: Page) -> float:
+_LEGAL_SUFFIX_RE = re.compile(
+    r"(?i)\b(?:pvt|private|ltd|limited|llp|inc|corporation|company)\b|pvt\.?\s*ltd"
+)
+
+
+def _score_supplier_name_candidate(
+    cand: str, ln: Line, page: Page, gstin: str = ""
+) -> float:
     """Higher = better. Prefer top letterhead; allow top-right bold/CAPS names."""
     if not cand or is_bad_supplier_name(cand):
         return -1.0
     score = 10.0
+    pan_ok = name_matches_pan_initial(cand, gstin)
+    if pan_ok is True:
+        score += 35.0
+    elif pan_ok is False:
+        score -= 25.0
+    if _LEGAL_SUFFIX_RE.search(cand):
+        score += 12.0
+    # Taglines share the letterhead line with the address ("… Solutions Bengaluru 560105")
+    if re.search(r"\b\d{6}\b|\d{3}\s\d{3}\b", cand):
+        score -= 18.0
     # Strong preference for the top band of the page
     top_band = max(page.height * 0.32, 1.0)
     if ln.cy <= top_band:
@@ -657,6 +774,10 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
         pool = others  # never fall back to our own GSTIN as "supplier"
         if not pool:
             return ""
+        # A GSTIN whose check digit verifies beats an OCR-mangled lookalike
+        valid = [g for g in pool if gstin_checksum_ok(g)]
+        if valid:
+            pool = valid
         from collections import Counter
         counts = Counter(pool)
         singles = [g for g in pool if counts[g] == 1]
@@ -670,9 +791,9 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
     for ln in lines:
         if ln.cy >= first_buyer_y:
             break
-        supplier_zone_gstins.extend(GSTIN_RE.findall(ln.text.upper()))
-    all_gstins = GSTIN_RE.findall(body_text.upper())
-    header_gstins = GSTIN_RE.findall(header_text.upper())
+        supplier_zone_gstins.extend(gstins_in(ln.text))
+    all_gstins = gstins_in(body_text)
+    header_gstins = gstins_in(header_text)
     zone = supplier_zone_gstins or header_gstins
     if zone:
         sup.gstin = _pick_supplier_gstin(zone)
@@ -746,7 +867,7 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
         # Peel right-side Tally columns glued onto the letterhead line
         # Split glued "BESCOMGSTIN:29…" as well as spaced "BESCOM GSTIN No."
         cand = _clean_value(re.split(
-            r"(?i)gstin|\bGST\b|\bInvoice\b|\bIRN\b|\bACK\b|\bDated\b|"
+            r"(?i)gstin|\bGST\b|\bInvoice\b|invoiceno|\bIRN\b|\bACK\b|\bDated\b|"
             r"\bDelivery\b|\bReference\b|\bBuyer's?\b",
             t)[0])
         cand = EMAIL_RE.sub(" ", cand)
@@ -755,7 +876,7 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
             continue
         if ADDRESS_FRAG_RE.search(cand) and not COMPANY_HINT_RE.search(cand):
             continue
-        score = _score_supplier_name_candidate(cand, ln, page)
+        score = _score_supplier_name_candidate(cand, ln, page, sup.gstin)
         if score < 0:
             continue
         if best is None or score > best[0]:
@@ -819,7 +940,9 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
             and header_lines[promo_idx].cy <= page.height * 0.22
             and sum(c.isalpha() for c in first) >= 5
             and not is_bad_supplier_name(first)
-            and _score_supplier_name_candidate(first, header_lines[promo_idx], page) >= 0
+            and _score_supplier_name_candidate(
+                first, header_lines[promo_idx], page, sup.gstin
+            ) >= 0
             and not re.search(
                 r"^\d|no\.?\s*\d|gstin|fac\.|corporate|office|manufacturing",
                 first, re.IGNORECASE,
@@ -962,8 +1085,13 @@ _INV_SLASH_SERIAL_RE = re.compile(
 _INV_LABEL_SKIP_RE = re.compile(
     r"(?i)e-?way|ack(?:nowledgement)?|\birn\b|dc\s*no|p\.?o\.?\s*no|"
     r"order\s*no|gstin|reference\s*no|dispatch|delivery|challan|"
-    r"vehicle|our\s*dc|your\s*dc"
+    r"vehicle|our\s*dc|your\s*dc|"
+    r"\b(?:rr|lr)\s*/?\s*(?:lr\s*)?no|\blr\s*date|wagon|truck\s*no|"
+    r"\bpan\b|\bcin\b|jt\.?\s*cit|customer\s*(?:code|po)|account\s*id|"
+    r"udyam|\bfac\.|factory|plot\s*no"
 )
+# Long letter-prefix + digit serials (UPRKT2610031473, GST2627001234)
+_INV_ALNUM_CODE_RE = re.compile(r"^[A-Z]{2,8}\d{6,14}$")
 
 SUPPLIER_NAME_SKIP_RE = re.compile(
     r"^Ack\s*Date|E-Way\s*Bill|Bill\s*Date|Original|Duplicate|Recipient|"
@@ -973,7 +1101,7 @@ SUPPLIER_NAME_SKIP_RE = re.compile(
 # Lines that are never a trading name even if they contain letters
 SUPPLIER_NAME_META_RE = re.compile(
     r"(?i)^(?:gstin|gst\s*in|gst\s*no|uin|pan|cin|state|ph\.?|tel|fax|"
-    r"irn|ack|invoice|tax\s*invoice|cash\s*memo|e-?invoice|"
+    r"irn|ack|invoices?(?:\s*no|no)?|tax\s*invoice|cash\s*memo|e-?invoice|"
     r"hsn|sac|sr\.?\s*no|product\s*description|particulars)\b"
 )
 COMPANY_HINT_RE = re.compile(
@@ -1022,7 +1150,8 @@ def is_own_company_gstin(g: str) -> bool:
 META_ROW_RE = re.compile(
     r"your\s*dc|dcno|dc\s*no|po\s*no|narration|being\s|ref\s*date|logistics|"
     r"shipping\s*company|declaration|terms\s*&|bank\s*detail|in\s*words|"
-    r"particulars\s*are\s*true|e&oe",
+    r"particulars\s*are\s*true|e&oe|"
+    r"reverse\s*charge|charge\s*basis|whether\s*the\s*tax",
     re.IGNORECASE,
 )
 
@@ -1065,6 +1194,8 @@ def _clean_inv_candidate(raw: str) -> Optional[str]:
         return None
     if re.fullmatch(r"[A-Za-z][A-Za-z-]*", t):
         return None
+    if _looks_like_date_inv_token(t):
+        return None
     if not _inv_shape_kind(t):
         if DATE_RE.fullmatch(t) or (
             DATE_RE.search(t) and not re.search(r"[A-Za-z].*\d", t)
@@ -1088,6 +1219,12 @@ def _squash_inv_text(text: str) -> str:
 
 def _looks_like_date_inv_token(cand: str) -> bool:
     t = (cand or "").strip()
+    # DEC-26 / Mar/2026 — month-year, not a serial
+    if re.fullmatch(
+        r"(?i)(?:\d{1,2}[-/])?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-/]\d{2,4}",
+        t,
+    ):
+        return True
     # FY invoice numbers look like dates to DATE_RE (26-27/12)
     if re.fullmatch(r"(?:20)?\d{2}-\d{2}/\d{1,6}", t):
         return False
@@ -1115,6 +1252,8 @@ def _inv_shape_kind(cand: str) -> str:
         return "prefix_slash"
     if re.fullmatch(r"\d{1,6}/\d{1,8}(?:/\d{1,8})?", t) and not _looks_like_date_inv_token(t):
         return "slash_serial"
+    if _INV_ALNUM_CODE_RE.fullmatch(t.upper()) and not GSTIN_RE.fullmatch(t.upper()):
+        return "alnum_code"
     return ""
 
 
@@ -1152,6 +1291,9 @@ def _inv_num_score(cand: str, *, how: str, page: Page, word: Optional[Word] = No
         score += 32
     elif how == "top_right":
         score += 18
+    # Read off an "Invoice No" label: beats any unlabelled pattern on the page
+    if how in ("below", "right", "same_word", "same_line"):
+        score += 12
     kind = _inv_shape_kind(cand)
     if kind == "fy":
         score += 40
@@ -1161,6 +1303,8 @@ def _inv_num_score(cand: str, *, how: str, page: Page, word: Optional[Word] = No
         score += 28
     elif kind == "prefix_slash":
         score += 24
+    elif kind == "alnum_code":
+        score += 26
     elif re.search(r"\d{2}-\d{2}", cand) or "/" in cand:
         score += 22
     if re.search(r"(?i)\b(?:inv|gst|in)-\d", cand):
@@ -1178,14 +1322,35 @@ def _inv_num_score(cand: str, *, how: str, page: Page, word: Optional[Word] = No
     return score
 
 
+def _value_tokens(text: str) -> List[str]:
+    """First token of a cell, plus later tokens that have an invoice-number shape.
+
+    OCR often boxes "TAX INVOICE UPRKT2610031473" as one word.
+    """
+    toks = (text or "").split()
+    if not toks:
+        return []
+    out = [toks[0]]
+    for tok in toks[1:]:
+        tok = tok.strip(".,:;()")
+        if _inv_shape_kind(tok) and tok not in out:
+            out.append(tok)
+    return out
+
+
 def find_invoice_number(pages: List[Page]) -> str:
+    ranked = rank_invoice_numbers(pages)
+    return ranked[0] if ranked else ""
+
+
+def rank_invoice_numbers(pages: List[Page], limit: int = 8) -> List[str]:
     """Search every page: labelled cells, values under/right of the label, then patterns.
 
     Tally/GST layouts put Invoice No. in the top-right with the value on the next
     line; e-way bill numbers sit in the next column and must not win.
     """
     if not pages:
-        return ""
+        return []
     scored: List[tuple] = []
 
     def add(cand: Optional[str], how: str, page: Page, word: Optional[Word] = None) -> None:
@@ -1229,11 +1394,13 @@ def find_invoice_number(pages: List[Page]) -> str:
                 if abs(w.cy - lab.cy) <= max(lab_h * 0.7, 14) and w.x0 >= lab.x1 - 8:
                     # Prefer the nearest right-hand token
                     if w.x0 - lab.x1 < page.width * 0.22:
-                        add(w.text.split()[0], "right", page, w)
+                        for tok in _value_tokens(w.text):
+                            add(tok, "right", page, w)
                 # Directly under the Invoice No. column
                 if lab.y1 - 6 <= w.y0 <= lab.y1 + 5.5 * lab_h:
                     if abs(w.cx - lab.cx) <= align:
-                        add(w.text.split()[0], "below", page, w)
+                        for tok in _value_tokens(w.text):
+                            add(tok, "below", page, w)
 
             # Remainder of the label's line after the label text
             for ln in page.lines:
@@ -1273,7 +1440,7 @@ def find_invoice_number(pages: List[Page]) -> str:
             add(m.group(1), "regex", page)
 
         # Shape harvest: INV-123, 2026-27/45, SRE/4952, 245/18 — header first
-        for ln in page.lines:
+        for li, ln in enumerate(page.lines):
             if _INV_LABEL_SKIP_RE.search(ln.text) and not _INV_LABEL_RE.search(ln.text):
                 continue
             if re.search(
@@ -1281,8 +1448,20 @@ def find_invoice_number(pages: List[Page]) -> str:
                 ln.text,
             ) and not _INV_LABEL_RE.search(ln.text):
                 continue
+            if ADDRESS_FRAG_RE.search(ln.text) and not _INV_LABEL_RE.search(ln.text):
+                continue
             for shape in _iter_inv_shapes(ln.text):
                 add(shape, "shape", page, ln.words[0] if ln.words else None)
+            # Letter+digit serial on the line under an "Invoice No" label
+            # (UPRKT2610031473); such codes have no slash/FY shape to harvest.
+            if any(
+                _INV_LABEL_RE.search(x.text)
+                for x in page.lines[max(0, li - 1): li + 1]
+            ):
+                for tok in ln.text.split():
+                    tok = tok.strip(".,:;()")
+                    if _inv_shape_kind(tok) == "alnum_code":
+                        add(tok, "below", page, ln.words[0] if ln.words else None)
 
         # Top-right tokens that already look like GST invoice numbers
         for w in words:
@@ -1292,10 +1471,70 @@ def find_invoice_number(pages: List[Page]) -> str:
             if _inv_shape_kind(tok) or re.search(r"\d{2}-\d{2}|[A-Z]{1,5}[/-]\d", tok):
                 add(tok, "top_right", page, w)
 
-    if not scored:
-        return ""
     scored.sort(key=lambda kv: kv[0], reverse=True)
-    return scored[0][1]
+    ranked: List[str] = []
+    for _, cand in scored:
+        if cand not in ranked:
+            ranked.append(cand)
+        if len(ranked) >= limit:
+            break
+    return ranked
+
+
+_DATE_LABEL_TIERS = (
+    re.compile(r"(?i)invoice\s*date|inv\.?\s*date|bill\s*date|date\s*of\s*invoice"),
+    re.compile(r"(?i)date\s*of\s*issue|\bdated\b"),
+    re.compile(r"(?i)\bdate\b"),
+)
+_DATE_LABEL_EXCLUDE_RE = re.compile(
+    r"(?i)due|removal|ack|delivery|dispatch|l\.?r\.?\s*(?:no|date)|\brr\b|"
+    r"order|p\.?o\b|challan|dc\s*date|your\s*dc|e-?way|supply\s*date|"
+    r"date\s*&\s*time\s*of\s*supply|disconnection|period"
+)
+
+
+def _date_near_label(lines: List[Line], idx: int, label_m: re.Match) -> str:
+    """Date on the label's line (after the label) or just below the label."""
+    ln = lines[idx]
+    after = ln.text[label_m.end():]
+    ds = DATE_RE.findall(after)
+    if ds:
+        return ds[0]
+    label_x = None
+    for w in ln.words:
+        if label_m.re.search(w.text):
+            label_x = w.cx
+            break
+    best: Optional[tuple] = None
+    for nxt in lines[idx + 1: idx + 3]:
+        if nxt.cy - ln.cy > max(_line_median_height(ln) * 3.5, 40):
+            break
+        for w in nxt.words:
+            dist = abs(w.cx - label_x) if label_x is not None else 0.0
+            if dist > 260:
+                continue
+            ds = DATE_RE.findall(w.text)
+            if ds and (best is None or dist < best[0]):
+                best = (dist, ds[-1] if dist and len(ds) > 1 else ds[0])
+        if best:
+            return best[1]
+    return ""
+
+
+def _find_invoice_date(lines: List[Line]) -> str:
+    for tier in _DATE_LABEL_TIERS:
+        for i, ln in enumerate(lines):
+            m = tier.search(ln.text)
+            if not m:
+                continue
+            # Only the label itself is checked for LR/order/due context
+            ctx = ln.text[max(0, m.start() - 14):m.end()]
+            if _DATE_LABEL_EXCLUDE_RE.search(ctx):
+                continue
+            found = _date_near_label(lines, i, m)
+            if found:
+                return found
+    return ""
 
 
 def extract_invoice(pages: List[Page], result: InvoiceResult) -> None:
@@ -1313,24 +1552,15 @@ def extract_invoice(pages: List[Page], result: InvoiceResult) -> None:
         if len(hex_chars) >= 64:
             inv.irn = hex_chars[:64].lower()
 
-    inv.number = find_invoice_number(pages) or inv.number
+    ranked = rank_invoice_numbers(pages)
+    inv.number = (ranked[0] if ranked else "") or inv.number
+    inv.number_candidates = ranked
 
-    # --- invoice date: prefer an explicitly labelled date line
-    date_label_re = re.compile(
-        r"(date\s*of\s*issue|invoice\s*date|bill\s*date|\bdated\b|\bdate\b)",
-        re.IGNORECASE,
-    )
-    for ln in lines:
-        if date_label_re.search(ln.text) and not re.search(
-            r"due|removal|ack|delivery|dispatch|l\.?r\.?\s*no|order|p\.?o\b",
-            ln.text, re.IGNORECASE,
-        ):
-            ds = DATE_RE.findall(ln.text)
-            if ds:
-                inv.date = ds[0]
-                break
+    inv.date = _find_invoice_date(lines) or inv.date
     if not inv.date:
-        ds = DATE_RE.findall(full_text)
+        ds = DATE_RE.findall("\n".join(
+            ln.text for ln in lines if not PRINT_CHROME_RE.search(ln.text)
+        ))
         if ds:
             inv.date = ds[0]
 
@@ -1364,7 +1594,7 @@ HEADER_TOKENS = {
         None,
     ],
     "hsn": [r"hsn|sac", None],
-    "qty": [r"qty|quantity", r"pkgs|\buom\b"],
+    "qty": [r"qty|quantity|net\s*w(?:t|eight)", r"pkgs|\buom\b"],
     "rate": [
         r"item\s*rate|uomrate|uom\s*rate|\brate\b",
         r"price",
@@ -1381,6 +1611,11 @@ HEADER_TOKENS = {
         r"fr(?:ie|ei)ght|shipping\s*ch|transport(?:ation)?\s*ch",
         r"\bfreight\b|\bfrieght\b|\bshipping\b",
     ],
+    "insurance": [
+        r"insurance|\bins\.?\s*(?:ch(?:a)?r?ge?s?|chrgs?|amt|amount)",
+        None,
+    ],
+    "godown": [r"godown", None],
     "amount": [
         r"taxable|value",
         # OCR often truncates Amount → Amoun / Amt
@@ -1498,12 +1733,100 @@ def _match_header_words(words: List[Word]) -> Optional[dict]:
     return None
 
 
+# Charge columns that sit between the goods amount and the taxable value.
+_CHARGE_COLUMN_ROLES = ("packing", "freight", "insurance", "godown")
+
+
+def _add_sink_columns(found: dict, words: List[Word]) -> dict:
+    """Claim header columns whose numbers must not spill into a real column.
+
+    Wide metal-mill layouts (Hindalco) print Gross Wt | Net Wt | Rate | Net Price |
+    Material Value | Packing | Freight | Ins. | Taxable Value. Without these extra
+    bands the taxable value lands in Insurance and Net Price lands in Discount.
+    """
+    used = {id(w) for w in found.values()}
+    free = [w for w in words if id(w) not in used]
+
+    rate = found.get("rate")
+    amount = found.get("amount")
+    net_price = next(
+        (w for w in free if re.search(r"(?i)net\s*(?:price|rate)", w.text)), None
+    )
+    if (
+        net_price is not None
+        and rate is not None
+        and net_price.cx > rate.cx
+        and (amount is None or net_price.cx < amount.cx)
+    ):
+        found["list_rate"] = rate
+        found["rate"] = net_price
+
+    qty = found.get("qty")
+    if qty is not None and re.search(r"(?i)net\s*w", qty.text):
+        for w in free:
+            if re.search(r"(?i)gross\s*w|\bpkgs?\b|\bpcs\b|\bpieces\b", w.text):
+                found[f"sink_{int(w.cx)}"] = w
+
+    charge_xs = [found[r].cx for r in _CHARGE_COLUMN_ROLES if r in found]
+    if amount is not None and charge_xs and not re.search(r"(?i)taxable", amount.text):
+        for w in free:
+            if re.search(r"(?i)taxable", w.text) and w.cx > max(charge_xs):
+                found["taxable_value"] = w
+                break
+    return found
+
+
+def _stack_header_words(chunk: List[Line]) -> List[Word]:
+    """Join labels printed on 2–4 stacked header lines into one box per column.
+
+    "NET" over "WT", "INS." over "CHRGS", "MATERIAL" over "VALUE" → one word each.
+    """
+    if len(chunk) < 2:
+        return list(chunk[0].words) if chunk else []
+    clusters: List[List[Word]] = []
+    for row in chunk:
+        claimed: set = set()
+        for w in sorted(row.words, key=lambda x: x.x0):
+            best_i, best_ov = None, 0.0
+            for i, cl in enumerate(clusters):
+                if i in claimed:
+                    continue
+                last = cl[-1]
+                if last.cy >= w.cy - 1:
+                    continue
+                ov = min(last.x1, w.x1) - max(last.x0, w.x0)
+                narrow = max(min(last.x1 - last.x0, w.x1 - w.x0), 1.0)
+                if ov / narrow >= 0.5 and ov > best_ov:
+                    best_i, best_ov = i, ov
+            if best_i is None:
+                clusters.append([w])
+                claimed.add(len(clusters) - 1)
+            else:
+                clusters[best_i].append(w)
+                claimed.add(best_i)
+    out: List[Word] = []
+    for cl in clusters:
+        if len(cl) == 1:
+            out.append(cl[0])
+            continue
+        out.append(Word(
+            text=" ".join(w.text for w in cl),
+            conf=min(w.conf for w in cl),
+            x0=min(w.x0 for w in cl),
+            y0=min(w.y0 for w in cl),
+            x1=max(w.x1 for w in cl),
+            y1=max(w.y1 for w in cl),
+        ))
+    return out
+
+
 def _is_header_continuation(ln: Line) -> bool:
     """A second header line is labels, not a priced item row."""
     keys = re.findall(
         r"description|particulars|\bqty\b|quantity|\brate\b|\bamount\b|"
         r"\bhsn\b|\bsac\b|taxable|\buom\b|\bunit\b|\bvalue\b|\bcharges\b|"
-        r"\bgoods\b|\bitem\b|\bper\b|\bsr\.?\s*no\b",
+        r"\bgoods\b|\bitem\b|\bper\b|\bsr\.?\s*no\b|\bcode\b|\bprem\b|"
+        r"\bwt\b|chrgs?\b|\bprice\b",
         ln.text,
         re.IGNORECASE,
     )
@@ -1520,18 +1843,19 @@ def _find_table_header(lines: List[Line]) -> tuple:
     """Find item table header; optionally merge one continuation header line."""
     best_h, best_idx, best_score = None, None, 0
     for i, ln in enumerate(lines):
-        for span in (1, 2):
+        for span in (1, 2, 3, 4):
             chunk = lines[i:i + span]
-            if len(chunk) > 1 and chunk[-1].cy - chunk[0].cy > 60:
+            if len(chunk) < span:
+                break
+            if len(chunk) > 1 and chunk[-1].cy - chunk[0].cy > 60 + 22 * (span - 2):
                 break
             if span > 1 and not _is_header_continuation(chunk[-1]):
                 break
-            words: List[Word] = []
-            for row in chunk:
-                words.extend(row.words)
+            words = _stack_header_words(chunk)
             h = _match_header_words(words)
             if not h:
                 continue
+            h = _add_sink_columns(h, words)
             score = len(h)
             if re.search(
                 r"description|particulars|product\s*name|item\s*description",
@@ -1589,6 +1913,9 @@ def _is_table_end(ln: Line) -> bool:
     ):
         return True
     if re.fullmatch(r"[\s.:]*total[\s.:]*", t, re.IGNORECASE):
+        return True
+    # Column-totals row under a wide grid ("TOTAL 277 366 159652.25 …"; OCR: TOTAI)
+    if re.match(r"(?i)^\s*tota[l1iI|]\b", t) and len(amounts_in(t)) >= 2:
         return True
     # Pre-tax subtotal row: "Total" with an amount, not a quantity summary
     if re.search(r"\btotal\b", t, re.IGNORECASE) and not re.search(
@@ -1691,6 +2018,9 @@ def _extract_line_items_from_page(
     prev_y: Optional[float] = None
     items: List[LineItem] = []
     current: Optional[LineItem] = None
+    # Description lines printed above the first priced row (wide mill layouts
+    # put "1. EMAS…-Industrial" on its own line, numbers on the next).
+    pending_desc: List[str] = []
 
     for ln in lines[start_idx:]:
         if _is_table_end(ln):
@@ -1698,6 +2028,12 @@ def _extract_line_items_from_page(
         if prev_y is not None and ln.cy - prev_y > max_gap:
             break
         if _is_item_table_header_row(ln):
+            continue
+        if (
+            not items
+            and _is_header_continuation(ln)
+            and not re.search(r"\d+\.\d{2}\b", ln.text)
+        ):
             continue
         if _SUBTOTAL_ROW_RE.search(ln.text.strip()):
             continue
@@ -2095,6 +2431,9 @@ def _extract_line_items_from_page(
             name = desc_text or (
                 current.description if current and not _line_item_complete(current) else ""
             )
+            if pending_desc and not items:
+                name = _clean_item_description(" ".join(pending_desc + [name]).strip())
+                pending_desc = []
             current = _make_item(qty, price, total, discount, name)
             items.append(current)
             prev_y = ln.cy
@@ -2113,6 +2452,9 @@ def _extract_line_items_from_page(
                 current.description = _clean_item_description(
                     (current.description + " " + cleaned).strip()
                 )
+                prev_y = ln.cy
+            elif current is None and not items and len(pending_desc) < 3:
+                pending_desc.append(cleaned)
                 prev_y = ln.cy
 
     return items
@@ -2156,6 +2498,9 @@ CHARGE_LABEL_RE = re.compile(
     r"|cartage(?:\s*charges?)?"
     r"|labour\s*charges?"
     r"|other\s*charges?"
+    r"|insurance(?:\s*charges?)?"
+    r"|ins\.?\s*ch(?:a)?r?ge?s"
+    r"|godown\s*charges?"
     r")\b"
 )
 
@@ -2421,6 +2766,10 @@ def _extract_charge_items_from_lines(lines: List[Line]) -> List[LineItem]:
             desc = "Cartage"
         elif "forwarding" in low:
             desc = "Forwarding Charges"
+        elif "insurance" in low or re.search(r"\bins\.?\s*ch", low):
+            desc = "Insurance Charges"
+        elif "godown" in low:
+            desc = "Godown Charges"
         elif "other" in low:
             desc = "Other Charges"
         out.append(_normalize_charge_item(LineItem(
@@ -2700,16 +3049,34 @@ def extract_line_items(
             col_charge_specs.append(
                 ("freight", "Freight", ("freight", "frieght", "ship", "transport"))
             )
+        if "insurance" in col_x:
+            col_charge_specs.append(
+                ("insurance", "Insurance Charges", ("insurance",))
+            )
+        if "godown" in col_x:
+            col_charge_specs.append(
+                ("godown", "Godown Charges", ("godown",))
+            )
         page = last_page_for_header
         start = (last_header_idx or 0) + 1
+        charge_bands = {
+            name: (left, right)
+            for name, left, right in _column_bands(col_x, page.width, None)
+        }
         for role, label, keys in col_charge_specs:
             col_total = 0.0
             col_x_pos = float(col_x[role])
+            left, right = charge_bands.get(role, (col_x_pos - 40, col_x_pos + 40))
+            # Neighbouring charge columns are ~50px apart on wide layouts; never
+            # reach further than the half-way line to the next column.
+            reach = max(page.width * 0.05, 40)
+            left = max(left, col_x_pos - reach)
+            right = min(right, col_x_pos + reach)
             for ln in page.lines[start:]:
                 if _is_table_end(ln) or _TAX_ROW_RE.search(ln.text):
                     break
                 for w in ln.words:
-                    if abs(w.cx - col_x_pos) > max(page.width * 0.05, 40):
+                    if not (left <= w.cx < right):
                         continue
                     for v in _values_in_token(w.text, "amount") or cell_numbers(w.text):
                         if v > 0 and not _is_gst_percent(v) and v < 1_000_000:
@@ -3252,6 +3619,15 @@ def extract_totals_and_tax(pages: List[Page], result: InvoiceResult) -> None:
             tax_implies = abs(tax_sum - round(tax_base * 0.18, 2)) <= 1.5 or abs(
                 tax_sum - round(tax_base * sum(float(t.rate or 0) for t in tax_lines) / 100.0, 2)
             ) <= 1.5
+            # Bases back-computed from a rounded tax (86.00 / 9% = 955.56) are not
+            # evidence against a printed Taxable Value.
+            derived_only = all(
+                float(t.rate or 0) > 0
+                and abs(float(t.base or 0) - round(float(t.amount) * 100.0 / float(t.rate), 2)) < 0.02
+                for t in tax_lines if float(t.base or 0) > 0
+            )
+            if derived_only and base_anchored and base:
+                tax_implies = False
             if tax_base and tax_implies:
                 if not base:
                     base = tax_base

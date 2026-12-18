@@ -22,6 +22,7 @@ from .config import (
     OCR_MAX_SIDE,
     OCR_REC_BATCH_NUM,
     OCR_REGION_PASSES,
+    OCR_TABLE_ZOOM,
     OCR_TOTALS_CROP_FRAC,
     OCR_USE_ANGLE_CLS,
     OCR_USE_GPU,
@@ -533,6 +534,131 @@ def _electricity_table_pass(ocr, img: np.ndarray, words: List[Word]) -> List[Wor
     return _merge_words(words, extra)
 
 
+_MONEY_TOKEN_RE = re.compile(r"\d+\.\d{2}(?!\d)")
+_HSN8_RE = re.compile(r"(?<!\d)\d{8}(?!\d)")
+_ITEM_DESC_HEAD_RE = re.compile(r"(?i)item\s*description|description\s*of\s*goods|particulars")
+_ITEM_HEADER_KEYS = (
+    re.compile(r"(?i)\bqty\b|quantity"),
+    re.compile(r"(?i)\brate\b"),
+    re.compile(r"(?i)\bamount\b|\bamt\b"),
+    re.compile(r"(?i)\bvalue\b|taxable"),
+    re.compile(r"(?i)\bhsn\b|\bsac\b"),
+    re.compile(r"(?i)\buom\b|\bunit\b|\bper\b"),
+    re.compile(r"(?i)\bprice\b"),
+    re.compile(r"(?i)\bdisc"),
+)
+
+
+def _find_unread_item_table(lines: List[Line], page_h: float) -> Optional[float]:
+    """y of the first priced item row when its column header was not OCR'd."""
+    for i, ln in enumerate(lines):
+        if ln.cy < page_h * 0.2:
+            continue
+        if len(_MONEY_TOKEN_RE.findall(ln.text)) < 3:
+            continue
+        near = " ".join(x.text for x in lines[max(0, i - 3): i + 1])
+        if not (_HSN8_RE.search(near) or _ITEM_DESC_HEAD_RE.search(near)):
+            continue
+        above = " ".join(
+            x.text for x in lines[:i] if x.cy >= ln.cy - page_h * 0.15
+        )
+        keys = sum(1 for rx in _ITEM_HEADER_KEYS if rx.search(above))
+        if keys >= 3:
+            return None
+        return ln.cy
+    return None
+
+
+def _boxes_overlap(a: Word, b: Word, frac: float) -> bool:
+    ix = min(a.x1, b.x1) - max(a.x0, b.x0)
+    iy = min(a.y1, b.y1) - max(a.y0, b.y0)
+    if ix <= 0 or iy <= 0:
+        return False
+    area = max((a.x1 - a.x0) * (a.y1 - a.y0), 1.0)
+    return ix * iy >= frac * area
+
+
+def _item_table_zoom_pass(
+    ocr, src: np.ndarray, page_w: float, page_h: float, words: List[Word]
+) -> List[Word]:
+    """Re-read the item table band at ~2x in overlapping tiles.
+
+    Paddle's detector shrinks a page to OCR_DET_LIMIT, so 6px column labels on
+    a landscape A4 vanish. Tiles keep each crop under that limit.
+    """
+    lines = _group_lines(words)
+    row_y = _find_unread_item_table(lines, page_h)
+    if row_y is None:
+        return words
+    src_h, src_w = src.shape[:2]
+    r = src_w / float(page_w)
+    y0 = int(max(0.0, row_y - page_h * 0.12) * r)
+    y1 = int(min(page_h, row_y + page_h * 0.08) * r)
+    band = src[y0:y1, :]
+    if band.size == 0:
+        return words
+
+    scale = min(3.0, max(1.0, 3500.0 / float(src_w)))
+    n_tiles = max(1, int(np.ceil(src_w * scale / 1400.0)))
+    step = src_w / float(n_tiles)
+    overlap = int(src_w * 0.06)
+    edge = overlap * 0.35
+
+    zoom: List[Word] = []
+    for i in range(n_tiles):
+        tx0 = max(0, int(i * step) - overlap)
+        tx1 = min(src_w, int((i + 1) * step) + overlap)
+        tile = cv2.resize(
+            band[:, tx0:tx1], None, fx=scale, fy=scale,
+            interpolation=cv2.INTER_CUBIC,
+        )
+        tile_w = (tx1 - tx0)
+        for w in _ocr_numpy_to_words(ocr, tile):
+            sx0, sx1 = w.x0 / scale, w.x1 / scale
+            # Words cut by the tile edge are read whole by the neighbour tile
+            if i > 0 and sx0 < edge:
+                continue
+            if i < n_tiles - 1 and sx1 > tile_w - edge:
+                continue
+            zoom.append(Word(
+                text=w.text,
+                conf=w.conf,
+                x0=(tx0 + sx0) / r,
+                y0=(y0 + w.y0 / scale) / r,
+                x1=(tx0 + sx1) / r,
+                y1=(y0 + w.y1 / scale) / r,
+            ))
+    if not zoom:
+        return words
+
+    deduped: List[Word] = []
+    for w in sorted(zoom, key=lambda x: -(x.conf * len(x.text))):
+        if w.conf < 0.6:
+            continue
+        if any(_boxes_overlap(w, k, 0.5) for k in deduped):
+            continue
+        deduped.append(w)
+
+    band_top, band_bot = y0 / r, y1 / r
+    kept: List[Word] = []
+    for w in words:
+        if band_top <= w.cy <= band_bot:
+            # Replace a first-pass word only with a zoom read at least as confident
+            if any(
+                _boxes_overlap(w, z, 0.3) and z.conf >= w.conf - 0.1
+                for z in deduped
+            ):
+                continue
+        kept.append(w)
+    added = [
+        z for z in deduped
+        if not any(
+            _boxes_overlap(w, z, 0.3) for w in kept if band_top <= w.cy <= band_bot
+        )
+    ]
+    return kept + added
+
+
 def _score_orientation_words(words: List[Word]) -> tuple:
     """Return (score, keyword_hits, fraction of boxes that look like upright text)."""
     if not words:
@@ -590,9 +716,12 @@ def _upright_invoice_image(ocr, img: np.ndarray, max_side: int) -> np.ndarray:
         cv2.ROTATE_180,
     ):
         rotated = cv2.rotate(img, rot)
-        score, _, _ = probe(rotated)
+        score, r_hits, r_wide = probe(rotated)
         if score > best_score + 1.5:
             best_score, best_img = score, rotated
+            # Clearly upright — the remaining rotations cannot read better
+            if r_hits >= 3 and r_wide >= 0.52:
+                break
     return best_img
 
 
@@ -660,6 +789,7 @@ def ocr_file(
             except Exception as exc:
                 print(f"OCR orientation check skipped: {exc}")
             thermal_like = _looks_like_thermal_image(img)
+            src = img
             if thermal_like:
                 img = _preprocess_thermal(img)
                 # Tall slips: allow a slightly larger long side so small text stays readable
@@ -686,6 +816,15 @@ def ocr_file(
                     words = _electricity_table_pass(ocr, img, words)
                 except Exception as exc:
                     print(f"OCR electricity table pass skipped: {exc}")
+                if OCR_TABLE_ZOOM and not _ELEC_OCR_HINT.search(
+                    " ".join(w.text for w in words)
+                ):
+                    try:
+                        words = _item_table_zoom_pass(
+                            ocr, src, img.shape[1], img.shape[0], words
+                        )
+                    except Exception as exc:
+                        print(f"OCR item table zoom skipped: {exc}")
             page = Page(
                 number=idx + 1,
                 width=img.shape[1],
@@ -694,7 +833,7 @@ def ocr_file(
                 lines=_group_lines(words),
             )
             pages.append(page)
-            del img
+            del img, src
     finally:
         images.clear()
         try:

@@ -26,6 +26,9 @@ class Invoice(BaseModel):
     date: str = ""
     due_date: str = ""
     irn: str = ""
+    # Ranked alternatives (best first) so supplier memory can pick the one that
+    # matches a learned number shape without re-running OCR.
+    number_candidates: List[str] = []
 
 
 class Totals(BaseModel):

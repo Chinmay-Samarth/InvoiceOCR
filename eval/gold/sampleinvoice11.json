@@ -1,11 +1,11 @@
 {
   "source_file": "sampleinvoice11.pdf",
   "supplier": {
-    "name": "Ack Date:11-May-26",
+    "name": "Omega Bright Steel & Components Pvt. Ltd",
     "gstin": "33AABCO0293M1ZE"
   },
   "invoice": {
-    "number": "522002483769",
+    "number": "C/26-27/297",
     "date": "11-May-26"
   },
   "totals": {

@@ -40,6 +40,49 @@ def _is_weak_name(value: Any) -> bool:
     return False
 
 
+def _norm_gstin(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def invoice_number_shape(number: Any) -> str:
+    """Learnable shape: digits → 9, letters/punctuation kept ("C/26-27/297" → "C/99-99/999")."""
+    text = re.sub(r"\s+", "", str(number or "").upper())
+    return re.sub(r"\d", "9", text)
+
+
+def _shape_regex(shape: str) -> "re.Pattern[str]":
+    parts = []
+    for m in re.finditer(r"9+|[^9]", shape):
+        tok = m.group(0)
+        if tok[0] == "9":
+            n = len(tok)
+            # Serial counters grow a digit now and then (0999 → 1000)
+            parts.append(r"\d{%d,%d}" % (max(1, n - 1), n + 1))
+        else:
+            parts.append(re.escape(tok))
+    return re.compile("^" + "".join(parts) + "$", re.IGNORECASE)
+
+
+def number_fits_shapes(number: Any, shapes: Any) -> bool:
+    text = re.sub(r"\s+", "", str(number or ""))
+    if not text or not isinstance(shapes, list):
+        return False
+    return any(
+        isinstance(s, str) and s and _shape_regex(s.upper()).match(text)
+        for s in shapes
+    )
+
+
+def _learned_shapes(mem_inv: Dict[str, Any]) -> list:
+    shapes = [s for s in (mem_inv.get("number_shapes") or []) if isinstance(s, str) and s]
+    last = _clean(mem_inv.get("last_number"))
+    if last:
+        shape = invoice_number_shape(last)
+        if shape not in shapes:
+            shapes.append(shape)
+    return shapes
+
+
 def normalize_memory(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return {
@@ -89,9 +132,27 @@ def apply_ocr_memory(result: InvoiceResult, memory: Any) -> InvoiceResult:
             result.supplier.billing_state = _clean(mem_sup.get("billing_state")) or ""
         applied = True
 
-    if _is_weak_name(result.supplier.name) and _clean(mem_sup.get("name")):
-        result.supplier.name = _clean(mem_sup.get("name")) or ""
-        applied = True
+    mem_name = _clean(mem_sup.get("name"))
+    same_gstin = bool(
+        _norm_gstin(mem_sup.get("gstin"))
+        and _norm_gstin(mem_sup.get("gstin")) == _norm_gstin(result.supplier.gstin)
+    )
+    if mem_name and not OWN_COMPANY_NAME_RE.search(mem_name) and (
+        _is_weak_name(result.supplier.name) or same_gstin
+    ):
+        # GSTIN is the identity; the ERP-confirmed name beats any letterhead read
+        if result.supplier.name != mem_name:
+            result.supplier.name = mem_name
+            applied = True
+
+    # Invoice number must fit a shape this supplier has used before
+    shapes = _learned_shapes(mem.get("invoice") or {})
+    if shapes and same_gstin and not number_fits_shapes(result.invoice.number, shapes):
+        for cand in result.invoice.number_candidates or []:
+            if number_fits_shapes(cand, shapes):
+                result.invoice.number = cand
+                applied = True
+                break
 
     if not _clean(result.supplier.billing_address) and _clean(mem_sup.get("billing_address")):
         result.supplier.billing_address = _clean(mem_sup.get("billing_address")) or ""
