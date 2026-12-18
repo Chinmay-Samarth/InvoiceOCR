@@ -101,6 +101,126 @@ class Page:
 _ocr_instance = None
 _ocr_lock = threading.Lock()
 
+# PaddleOCR is line-level: use_space_char is on, but dense Tally/thermal
+# scans still drop spaces (GSTIN:29AA…, 5.000KGS, Total1,51,725.00).
+# Insert spaces at invoice-safe boundaries; never split GSTIN/PAN/CIN/IFSC/IRN.
+_KEEP_CODE_RE = re.compile(
+    r"(?:"
+    r"\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9][Z2][A-Z0-9]"  # GSTIN
+    r"|[UL]\d{5}[A-Z]{2}\d{4}[A-Z]{3}\d{6}"  # CIN
+    r"|[A-Z]{4}0[A-Z0-9]{6}"  # IFSC
+    r"|[A-Z]{5}\d{4}[A-Z]"  # PAN
+    r"|[A-F0-9]{32,}"  # IRN / ack hash
+    r"|INV[./-]?\d+"  # INV-1234
+    r"|\d{2}[A-Z]{3,10}[-/]\d{2,8}"  # 26GSTPRY-926
+    r"|[A-Z]{2}\d{2}[A-Z]{1,3}\d{3,4}"  # KA52A3591
+    r")",
+    re.IGNORECASE,
+)
+_KEEP_PLACEHOLDER = "\uE000{}\uE001"
+_LABEL_HEAD_RE = re.compile(
+    r"(?i)\b("
+    r"GSTIN(?:/UIN)?|GSTN?\s*No\.?|GST\s*No\.?|CIN(?:\s*Number)?|"
+    r"PAN(?:\s*No\.?)?|IFSC(?:\s*Code)?|HSN(?:/SAC)?|SAC|"
+    r"Inv(?:oice)?\.?\s*No\.?|Bill\s*No\.?|Ack\.?\s*(?:No|Date)\.?|"
+    r"IRN|A/?C\s*(?:No\.?|Type)|PO(?:\s*No\.?)?|State(?:\s*Name|\s*Code)?|"
+    r"Date|Time|Qty|Quantity|Rate|Amount|Total|Code|"
+    r"Phone(?:\s*No)?\.?|E-?Way\s*Bill\s*No\.?|"
+    r"Account\s*Number|Vehicle\s*No\.?|Due\s*Date"
+    r")\s*[.:]*\s*(?=\d|[A-Z]{2}\d|\uE000)"
+)
+# Longer tokens first so kgs/kVA/hrs win over kg/hr.
+_UNIT_TOKEN = (
+    r"litres?|liters?|units?|rolls?|bags?|sets?|mtrs?|ltrs?|"
+    r"kgs|kg|nos|no|pcs|qty|unt|kvah|kwh|kva|hrs|hr|mm"
+)
+_UNIT_AFTER_NUM_RE = re.compile(
+    rf"(?i)(\d)({_UNIT_TOKEN})(?![a-z])"
+)
+_UNIT_BEFORE_NUM_RE = re.compile(rf"(?i)({_UNIT_TOKEN})(?=\d)")
+_UNIT_CONNECTOR_RE = re.compile(
+    rf"(?i)(\d)\s*({_UNIT_TOKEN})\s*(at|to|per)(?-i:(?![a-z]))"
+)
+_CAMEL_RE = re.compile(r"(?<![kK])(?<=[a-z]{2})([A-Z])")
+_PLACE_PIN_RE = re.compile(r"([A-Za-z]{3,})(\d{5,6})\b")
+_PIN_PLACE_RE = re.compile(r"\b(\d{5,6})([A-Z][a-z]{2,})")
+_DATE_TIME_RE = re.compile(
+    r"(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})(\d{1,2}[.:]\d{2})"
+)
+_TAX_HEAD_RE = re.compile(r"(?i)\b(CGST|SGST|IGST|UGST|CESS)\s*(?=\d)")
+_RS_NUM_RE = re.compile(r"(?i)\b(Rs\.?/?L?|INR)\s*(?=-?\d)")
+_TO_TIME_RE = re.compile(r"(?i)\bto(?=\d)")
+_HRS_TO_RE = re.compile(r"(?i)(hrs?\.?)(?=to\b)")
+_PAGE_OF_RE = re.compile(r"(?i)(\d)\s*of\s*(\d)")
+_EWAY_RE = re.compile(r"(?i)(?<=[A-Z])(?=E-?Way\b)")
+_SERIAL_WORD_RE = re.compile(r"(?<=\d)(?=[A-Z][a-z]{2,})")
+_SERIAL_CAPS_RE = re.compile(r"(?<=\d)(?=[A-Z]{4,}(?:\b|[a-z]))")
+_COLON_GLUE_RE = re.compile(r"(?<=[A-Za-z.])([:=])(?=[A-Za-z0-9])")
+_AMOUNT_RS_RE = re.compile(
+    r"(?i)\b(Amount|Rate|Volume|NetAmount)\s*(Rs\.?/?L?|L)(?=\d|\b)"
+)
+_PER_K_RE = re.compile(r"(?i)(?<=\d)per(?=k(?:va|wh))")
+
+
+def repair_ocr_spacing(text: str) -> str:
+    """Insert missing spaces between labels, numbers, and units.
+
+    Conservative: GSTIN / PAN / CIN / IFSC / IRN / invoice-like codes stay
+    intact. Safe to run more than once.
+    """
+    if not text or len(text) < 3:
+        return text
+    kept: List[str] = []
+
+    def _stash(match: re.Match) -> str:
+        kept.append(match.group(0))
+        return _KEEP_PLACEHOLDER.format(len(kept) - 1)
+
+    out = _KEEP_CODE_RE.sub(_stash, text)
+    out = _COLON_GLUE_RE.sub(r"\1 ", out)
+
+    def _label_space(match: re.Match) -> str:
+        raw = match.group(0)
+        core = raw.rstrip(" .:").rstrip()
+        return core + ": "
+
+    out = _LABEL_HEAD_RE.sub(_label_space, out)
+    out = _DATE_TIME_RE.sub(r"\1 \2", out)
+    out = _UNIT_CONNECTOR_RE.sub(r"\1 \2 \3 ", out)
+    out = _UNIT_AFTER_NUM_RE.sub(r"\1 \2", out)
+    out = _UNIT_BEFORE_NUM_RE.sub(r"\1 ", out)
+    out = _HRS_TO_RE.sub(r"\1 ", out)
+    out = _TO_TIME_RE.sub("to ", out)
+    out = _PER_K_RE.sub(" per ", out)
+    out = _CAMEL_RE.sub(r" \1", out)
+    out = _AMOUNT_RS_RE.sub(r"\1 \2 ", out)
+    out = _RS_NUM_RE.sub(r"\1 ", out)
+    out = _TAX_HEAD_RE.sub(r"\1 ", out)
+    out = _SERIAL_WORD_RE.sub(" ", out)
+    out = _SERIAL_CAPS_RE.sub(" ", out)
+    out = _PLACE_PIN_RE.sub(r"\1 \2", out)
+    out = _PIN_PLACE_RE.sub(r"\1 \2", out)
+    out = _PAGE_OF_RE.sub(r"\1 of \2", out)
+    out = _EWAY_RE.sub(" ", out)
+    out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    for i in range(len(kept) - 1, -1, -1):
+        out = out.replace(_KEEP_PLACEHOLDER.format(i), kept[i])
+    return out
+
+
+def apply_ocr_spacing(pages: List["Page"]) -> None:
+    """Repair glued OCR tokens on live and cached pages (in-place)."""
+    seen = set()
+    for page in pages or []:
+        for group in (page.words, *(ln.words for ln in (page.lines or []))):
+            for word in group or []:
+                wid = id(word)
+                if wid in seen:
+                    continue
+                seen.add(wid)
+                word.text = repair_ocr_spacing(word.text)
+
+
 
 def _gpu_usable() -> bool:
     """True when OCR_USE_GPU is set and Paddle was built/run with CUDA."""
@@ -158,6 +278,7 @@ def get_ocr():
                     rec_batch_num=OCR_REC_BATCH_NUM,
                     enable_mkldnn=enable_mkldnn,
                     det_limit_side_len=OCR_DET_LIMIT,
+                    use_space_char=True,
                     use_mp=False,
                 )
                 _ocr_instance._invoice_ocr_use_gpu = use_gpu  # type: ignore[attr-defined]
@@ -221,6 +342,27 @@ def _limit_image_size(img: np.ndarray, max_side: int) -> np.ndarray:
         img,
         (int(w * scale), int(h * scale)),
         interpolation=cv2.INTER_AREA,
+    )
+
+
+def _ensure_readable_size(img: np.ndarray, max_side: int, min_long: int = 2200) -> np.ndarray:
+    """Upscale small phone-photo / print-to-PDF scans so table digits survive OCR."""
+    h, w = img.shape[:2]
+    longest = max(h, w)
+    target = min_long
+    if max_side and max_side > 0:
+        target = min(max_side, min_long)
+        if max_side >= min_long:
+            target = min_long
+        else:
+            target = max_side
+    if longest >= target or target <= 0:
+        return img
+    scale = target / float(longest)
+    return cv2.resize(
+        img,
+        (int(w * scale), int(h * scale)),
+        interpolation=cv2.INTER_CUBIC,
     )
 
 
@@ -304,6 +446,10 @@ def _ocr_numpy_to_words(ocr, img: np.ndarray) -> List[Word]:
             text = (text or "").strip()
             if not text:
                 continue
+            # Diameter glyph → "dia" early so extractors / ERP mappers see a
+            # stable token instead of OCR lookalikes 0 / O / o.
+            text = re.sub(r"[Øø⌀∅φΦ]", "dia", text)
+            text = repair_ocr_spacing(text)
             words.append(Word(
                 text=text, conf=float(conf),
                 x0=min(xs), y0=min(ys), x1=max(xs), y1=max(ys),
@@ -333,8 +479,50 @@ def _merge_words(base: List[Word], extra: List[Word]) -> List[Word]:
 _INVOICE_ORIENT_KW = re.compile(
     r"(?i)\b(?:tax\s*invoice|invoice|gstin|gst\s*in|hsn|sac|taxable|"
     r"cgst|sgst|igst|quantity|qty|amount|total|bill\s*to|ship\s*to|"
-    r"supplier|tax\s*invoice|original\s*for|e-?way)\b"
+    r"supplier|tax\s*invoice|original\s*for|e-?way|"
+    r"bescom|demand\s*charges|detailed\s*bill)\b"
 )
+
+_ELEC_OCR_HINT = re.compile(
+    r"(?i)bescom|bangalore\s*electricity|your\s*detailed\s*bill|"
+    r"demand\s*charges|fuel\s*cost\s*adjustment"
+)
+
+
+def _electricity_table_pass(ocr, img: np.ndarray, words: List[Word]) -> List[Word]:
+    """Re-OCR the right-hand 'Your Detailed Bill' table at higher scale."""
+    text = " ".join(w.text for w in words)
+    if not _ELEC_OCR_HINT.search(text):
+        return words
+    h, w = img.shape[:2]
+    if h < 80 or w < 80:
+        return words
+    x0 = int(w * 0.34)
+    y0 = int(h * 0.36)
+    crop = img[y0:h, x0:w]
+    if crop.size == 0:
+        return words
+    ch, cw = crop.shape[:2]
+    long = max(ch, cw)
+    scale = 1.0
+    if long < 1800:
+        scale = 1800.0 / float(long)
+        crop = cv2.resize(
+            crop,
+            (int(cw * scale), int(ch * scale)),
+            interpolation=cv2.INTER_CUBIC,
+        )
+    extra: List[Word] = []
+    for word in _ocr_numpy_to_words(ocr, crop):
+        extra.append(Word(
+            text=word.text,
+            conf=word.conf,
+            x0=word.x0 / scale + x0,
+            y0=word.y0 / scale + y0,
+            x1=word.x1 / scale + x0,
+            y1=word.y1 / scale + y0,
+        ))
+    return _merge_words(words, extra)
 
 
 def _score_orientation_words(words: List[Word]) -> tuple:
@@ -470,6 +658,8 @@ def ocr_file(
                 side = max(max_side, 2800) if max_side > 0 else max_side
             else:
                 side = max_side
+                # Print-to-PDF / phone photos of A4 bills arrive tiny; upscale first
+                img = _ensure_readable_size(img, side)
             img = _limit_image_size(img, side)
             words = _ocr_numpy_to_words(ocr, img)
             if do_regions and not thermal_like:
@@ -483,6 +673,11 @@ def ocr_file(
                     words = _merge_words(words, extra)
                 except Exception as exc:
                     print(f"OCR region pass skipped: {exc}")
+            if not thermal_like:
+                try:
+                    words = _electricity_table_pass(ocr, img, words)
+                except Exception as exc:
+                    print(f"OCR electricity table pass skipped: {exc}")
             page = Page(
                 number=idx + 1,
                 width=img.shape[1],

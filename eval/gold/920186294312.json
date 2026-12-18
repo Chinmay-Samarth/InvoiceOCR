@@ -1,0 +1,35 @@
+{
+  "source_file": "920186294312.pdf",
+  "document_type": "electricity_bill",
+  "supplier": {
+    "name": "BESCOM",
+    "gstin": "29AACCB1412G1Z5"
+  },
+  "invoice": {
+    "number": "920186294312",
+    "date": "01-12-2026",
+    "due_date": "15-12-2026"
+  },
+  "totals": {
+    "base_amount": 199631.27,
+    "tax_amount": 21234.98,
+    "round_off": -0.34,
+    "total_amount": 220444.0
+  },
+  "line_items": [
+    {"description": "Demand Charges", "quantity": 1, "unit_price": 50400.0, "total": 50400.0},
+    {"description": "Energy Charges", "quantity": 1, "unit_price": 202488.0, "total": 202488.0},
+    {"description": "Fuel Cost Adjustment Charges", "quantity": 1, "unit_price": -10738.0, "total": -10738.0},
+    {"description": "Interest on Revenue", "quantity": 1, "unit_price": 358.2, "total": 358.2},
+    {"description": "P&G Surcharge", "quantity": 1, "unit_price": 10738.0, "total": 10738.0},
+    {"description": "Arrears", "quantity": 1, "unit_price": -78840.0, "total": -78840.0},
+    {"description": "Tariff Revision Arrears", "quantity": 1, "unit_price": 6711.0, "total": 6711.0},
+    {"description": "True up Charges", "quantity": 1, "unit_price": 18514.07, "total": 18514.07}
+  ],
+  "tax_lines": [
+    {"kind": "GST", "rate": 0, "base": 0, "amount": 19223.92},
+    {"kind": "GST", "rate": 0, "base": 0, "amount": 344.79},
+    {"kind": "GST", "rate": 0, "base": 0, "amount": 1666.27}
+  ],
+  "notes": "BESCOM HT bill. Supplier=BESCOM not BESCOMGSTIN. Last table from Demand Charges. FCA and Arrears signed negative. Rows with tax go to tax_lines. Skip Current Bill / Net Payable as items."
+}

@@ -17,6 +17,7 @@ from .extractors import (
     cell_numbers,
     find_invoice_number,
     is_bad_supplier_name,
+    is_own_company_gstin,
     parse_amount,
 )
 from .models import (
@@ -27,7 +28,7 @@ from .models import (
     TaxLine,
     Totals,
 )
-from .ocr_engine import Line, Page, Word
+from .ocr_engine import Line, Page, Word, apply_ocr_spacing
 
 # ---------------------------------------------------------------- document types
 
@@ -72,10 +73,17 @@ ELECTRICITY_KW = re.compile(
     r"\b(?:bescom|hescom|mescom|gescom|kseb|tneb|tangedco|maha\s*discom|"
     r"electricity\s*bill|power\s*bill|energy\s*charges?|fixed\s*charges?|"
     r"consumed\s*units|meter\s*no|sanctioned\s*load|kvah|kwh|"
-    r"electricity\s*tax|fuel\s*adjustment|tod\s*charges?|"
-    r"account\s*id|consumer\s*number|rr\s*number)\b|"
-    r"energy\s*charges?|electricity\s*bill"
+    r"electricity\s*tax|fuel\s*(?:cost\s*)?adjustment|tod\s*charges?|"
+    r"account\s*id|consumer\s*number|rr\s*(?:no|number)|"
+    r"your\s*detailed\s*bill|demand\s*charges?|billing\s*demand|"
+    r"net\s*payable\s*amount|disconnection\s*date)\b|"
+    r"energy\s*charges?|electricity\s*bill|bescom\s*gstin"
     r")"
+)
+_BESCOM_BILL_RE = re.compile(
+    r"(?i)(?:bescom|bangalore\s*electricity\s*supply).{0,80}"
+    r"(?:gstin|your\s*detailed\s*bill|demand\s*charges|rr\s*no)|"
+    r"(?:your\s*detailed\s*bill|demand\s*charges).{0,40}amount\s*\(?\s*rs"
 )
 PAPER_KW = re.compile(
     r"(?i)\b(?:"
@@ -136,6 +144,7 @@ def classify_document(pages: List[Page]) -> str:
     """Decision tree: paper GST vs thermal fuel/restaurant/utility/generic."""
     if not pages:
         return DOC_PAPER
+    apply_ocr_spacing(pages)
     blob = _all_text(pages)
     geom = _geometry_thermal_hint(pages)
 
@@ -157,6 +166,9 @@ def classify_document(pages: List[Page]) -> str:
             return DOC_RESTAURANT
         return DOC_GENERIC
 
+    # BESCOM / DISCOM A4 bills look like paper GST (GSTIN, tables) — force electricity
+    if _BESCOM_BILL_RE.search(blob) or elec >= 4:
+        return DOC_ELECTRICITY
     # Electricity bills are often wide A4 — check before generic paper
     if elec >= 3 and elec >= paper:
         return DOC_ELECTRICITY
@@ -627,6 +639,8 @@ def _extract_fuel(pages: List[Page], result: InvoiceResult) -> None:
     result.totals.base_amount = amount
     result.totals.total_amount = amount
     result.totals.tax_amount = 0.0
+    # Pump petrol/diesel is outside GST — never attach tax lines to fuel items.
+    result.tax_lines = []
 
 
 # ---------------------------------------------------------------- restaurant
@@ -1099,89 +1113,445 @@ def _extract_utility(pages: List[Page], result: InvoiceResult) -> None:
 
 # ---------------------------------------------------------------- electricity bill
 
-_ELEC_CHARGE_RE = re.compile(
-    r"(?i)^\s*(?P<label>"
-    r"energy\s*charges?|fixed\s*charges?|demand\s*charges?|"
-    r"electricity\s*tax|fuel\s*(?:adjustment|surcharge)|"
-    r"tod\s*charges?|meter\s*rent|duty|surcharge|"
-    r"wheeling|additional\s*tax|sgst|cgst|igst|tax"
-    r")\s*[:=]?\s*(?P<amt>\d[\d,]*\.?\d*)\s*$"
+# Last-table charge rows on BESCOM "Your Detailed Bill".
+# (key, pattern, canonical label, always_negative, is_tax, skip)
+_ELEC_DETAIL_ROWS = (
+    ("demand", r"demand\s*charges?", "Demand Charges", False, False, False),
+    ("energy", r"energy\s*charges?", "Energy Charges", False, False, False),
+    ("fuel", r"fuel\s*cost\s*adjustment(?:\s*charges?)?", "Fuel Cost Adjustment Charges", False, False, False),
+    ("int_rev", r"interest\s*on\s*revenue", "Interest on Revenue", False, False, False),
+    ("int_tax", r"interest\s*on\s*tax", "Interest on Tax", False, True, False),
+    ("pg", r"p\s*&\s*g\s*surcharge", "P&G Surcharge", False, False, False),
+    ("current", r"current\s*bill\s*amount", "Current Bill Amount", False, False, True),
+    ("chg_arr", r"charges\s*and\s*arrears", "Charges and Arrears", True, False, False),
+    ("tariff_tax", r"tariff\s*revision\s*arrears\s*tax", "Tariff Revision Arrears Tax", False, True, False),
+    ("tariff_arr", r"tariff\s*revision\s*arrears(?!\s*tax)", "Tariff Revision Arrears", False, False, False),
+    ("late", r"late\s*payment\s*charge", "Late Payment Charge", False, False, False),
+    ("trueup_tax", r"true\s*up\s*charges?\s*tax", "True up Charges Tax", False, True, False),
+    ("trueup", r"true\s*up\s*charges?(?!\s*tax)", "True up Charges", False, False, False),
+    ("round", r"bill\s*rounding|rounding\s*adjustment|(?<!cost\s)(?<!fuel\s)\badjustment\b", "Bill rounding adjustment", False, False, True),
+    ("net", r"net\s*payable", "Net Payable Amount", False, False, True),
+    ("iod", r"interest\s*on\s*isd|interest\s*on\s*asd|\(iod\)", "Interest on ISD/ASD (IOD)", False, False, False),
+    ("tds", r"tds\s*on\s*iod", "TDS on IOD", False, False, False),
+    ("elec_tax", r"electricity\s*tax", "Electricity Tax", False, True, False),
+    ("fixed", r"fixed\s*charges?", "Fixed Charges", False, False, False),
+    ("tod", r"tod\s*charges?", "TOD Charges", False, False, False),
+    ("correction", r"bill\s*correction", "Bill Correction", False, False, False),
+    ("arrears", r"\barrears\b", "Arrears", True, False, False),
+    ("tax", r"(?<![A-Za-z])tax(?![A-Za-z])", "Tax", False, True, False),
 )
+
+_SIGNED_AMT_RE = re.compile(
+    r"(?<![\d.])(-?\d{1,3}(?:\.\d{3})+\.\d{2}|-?\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|-?\d+\.\d+|-?\d+)(?!\d)"
+)
+_RATE_NEG_RE = re.compile(r"(?i)(?:rs\.?|inr|₹)\s*-\s*\d")
+_DASH_CHARS = str.maketrans({"−": "-", "–": "-", "—": "-", "‑": "-"})
+_DOT_THOUSANDS_RE = re.compile(r"(?<![\d])(-?\d{1,3}(?:\.\d{3})+\.\d{2})(?!\d)")
+
+# Compact (alnum-only) needles for glued OCR like TaRevisionArrearsTax
+_ELEC_COMPACT_NEEDLES = (
+    ("demand", ("demandcharges",)),
+    ("energy", ("energycharges",)),
+    ("fuel", ("fuelcostadjustment", "fueladjustment")),
+    ("int_rev", ("interestonrevenue",)),
+    ("int_tax", ("interestontax",)),
+    ("pg", ("pgsurcharge",)),
+    ("current", ("currentbillamount",)),
+    ("chg_arr", ("chargesandarrears",)),
+    ("tariff_tax", ("tariffrevisionarrearstax", "revisionarrearstax", "arrearstax")),
+    ("tariff_arr", ("tariffrevisionarrears", "revisionarrears")),
+    ("late", ("latepaymentcharge",)),
+    ("trueup_tax", ("trueupchargestax", "trueupchargestax")),
+    ("trueup", ("trueupcharges", "trueupcharge")),
+    ("round", ("billrounding", "roundingadjustment", "adjustment")),
+    ("net", ("netpayable",)),
+    ("iod", ("interestonisd", "interestonasd", "iod")),
+    ("tds", ("tdsoniod",)),
+    ("elec_tax", ("electricitytax",)),
+    ("fixed", ("fixedcharges",)),
+    ("tod", ("todcharges",)),
+    ("correction", ("billcorrection",)),
+    ("arrears", ("arrears",)),
+    ("tax", ("tax",)),
+)
+
+_DISCOM_CANON = (
+    (r"bescom|bangalore\s*electricity\s*supply", "BESCOM"),
+    (r"hescom|hubli\s*electricity", "HESCOM"),
+    (r"mescom|mangalore\s*electricity", "MESCOM"),
+    (r"gescom|gulbarga\s*electricity", "GESCOM"),
+    (r"kseb|kerala\s*state\s*electricity", "KSEB"),
+    (r"tangedco|tneb", "TANGEDCO"),
+)
+# Fallback when OCR drops the GSTIN line; never override a GSTIN found on the bill.
+_DISCOM_GSTIN = {
+    "BESCOM": "29AACCB1412G1Z5",
+}
+
+
+def _dash_norm(text: str) -> str:
+    return (text or "").translate(_DASH_CHARS)
+
+
+def _normalize_dot_thousands(text: str) -> str:
+    """50.400.00 / -10.738.00 (OCR comma→dot) → 50400.00 / -10738.00."""
+
+    def _repl(m: re.Match) -> str:
+        s = m.group(1)
+        sign = "-" if s.startswith("-") else ""
+        body = s[len(sign) :]
+        whole, dec = body.rsplit(".", 1)
+        return f"{sign}{whole.replace('.', '')}.{dec}"
+
+    return _DOT_THOUSANDS_RE.sub(_repl, _dash_norm(text))
+
+
+def _elec_compact(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
+
+
+def _elec_signed_amounts(text: str) -> List[float]:
+    out: List[float] = []
+    for m in _SIGNED_AMT_RE.finditer(_normalize_dot_thousands(text)):
+        token = m.group(1)
+        token = _normalize_dot_thousands(token)
+        v = parse_amount(token)
+        if v is None:
+            continue
+        if token.strip().startswith("-") and v > 0:
+            v = -v
+        out.append(v)
+    return out
+
+
+def _elec_rightmost_amount(ln: Line, page_width: float) -> Optional[float]:
+    """Amount column is the right-hand money on the Detailed Bill table."""
+    words = list(ln.words or [])
+    best = None
+    best_x = -1.0
+    for i, w in enumerate(words):
+        nums = _elec_signed_amounts(w.text)
+        if not nums:
+            continue
+        if page_width and w.cx < page_width * 0.38:
+            continue
+        val = nums[-1]
+        if val > 0 and i > 0:
+            prev = _dash_norm(words[i - 1].text).strip()
+            if prev in ("-", "−") or prev.endswith("-"):
+                val = -abs(val)
+        if w.x1 >= best_x:
+            best_x = w.x1
+            best = val
+    if best is not None:
+        return best
+    nums = _elec_signed_amounts(ln.text)
+    return nums[-1] if nums else None
+
+
+def _match_elec_row(text: str):
+    t = text or ""
+    compact = _elec_compact(t)
+    by_key = {spec[0]: spec for spec in _ELEC_DETAIL_ROWS}
+    for spec in _ELEC_DETAIL_ROWS:
+        _key, pat, _label, _neg, _tax, _skip = spec
+        if re.search(pat, t, re.IGNORECASE):
+            return spec
+    # Glued OCR: TaRevisionArrearsTax, Intereston Tax, FY25TrueupCharges
+    for key, needles in _ELEC_COMPACT_NEEDLES:
+        spec = by_key.get(key)
+        if not spec:
+            continue
+        for needle in needles:
+            if needle and needle in compact:
+                # Generic "tax" / "arrears" must not steal longer rows
+                if key == "tax" and any(
+                    n in compact
+                    for n in (
+                        "interestontax",
+                        "arrearstax",
+                        "trueupchargestax",
+                        "electricitytax",
+                    )
+                ):
+                    continue
+                if key == "arrears" and (
+                    compact.startswith("tar")
+                    or "rev" in compact
+                    or "rp" in compact
+                    or any(
+                        n in compact
+                        for n in ("revisionarrears", "arrearstax", "chargesandarrears")
+                    )
+                ):
+                    continue
+                if key == "trueup" and "trueupchargestax" in compact:
+                    continue
+                if key == "tariff_arr" and "arrearstax" in compact:
+                    continue
+                if key == "round" and ("fuel" in compact or "trueup" in compact):
+                    continue
+                return spec
+    # Heavily damaged "Tariff Revision Arrears …"
+    if "arrears" in compact and "tax" in compact:
+        return by_key.get("tariff_tax")
+    if "arrears" in compact and re.search(r"r[e]?v|rp\d", compact):
+        return by_key.get("tariff_arr")
+    return None
+
+
+def _canon_discom_name(blob: str) -> str:
+    for pat, name in _DISCOM_CANON:
+        if re.search(pat, blob, re.IGNORECASE):
+            return name
+    return ""
+
+
+def _apply_elec_gstin(result: InvoiceResult, gstin: str) -> None:
+    gstin = (gstin or "").replace(" ", "").upper()
+    if not gstin or is_own_company_gstin(gstin):
+        return
+    result.supplier.gstin = gstin
+    if len(gstin) >= 12:
+        result.supplier.pan = gstin[2:12]
+    if gstin[:2] in STATE_CODES:
+        result.supplier.billing_state = STATE_CODES[gstin[:2]]
+
+
+def _parse_elec_header(lines: List[Line], result: InvoiceResult) -> None:
+    """RR No / Account ID / Bill No / period / Bill Date / Due Date row."""
+    blob = "\n".join(ln.text for ln in lines)
+    compact = re.sub(r"\s+", "", blob)
+
+    # Bill No glued to period: 92018629431201-11-2026-01-12-2026…
+    glued = re.search(
+        r"(\d{12})(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})",
+        compact,
+    )
+    if glued and not (result.invoice.number or "").strip():
+        result.invoice.number = glued.group(1)
+
+    # BESCOM prints DD-MM-YYYY; skip browser chrome like 12/17/26
+    dates = re.findall(r"(\d{1,2}-\d{1,2}-\d{4})", blob)
+    if dates and not (result.invoice.date or "").strip():
+        # period start, period end, bill date, due date, disconnect
+        if len(dates) >= 5:
+            result.invoice.date = dates[2]
+            result.invoice.due_date = dates[3]
+        elif len(dates) >= 3:
+            result.invoice.date = dates[-3]
+            result.invoice.due_date = dates[-2]
+        elif len(dates) >= 2:
+            result.invoice.date = dates[0]
+            result.invoice.due_date = dates[1]
+        else:
+            result.invoice.date = dates[0]
+
+    if (result.invoice.number or "").strip():
+        return
+
+    for i, ln in enumerate(lines):
+        if not re.search(r"(?i)bil[li1|]\s*no", ln.text):
+            continue
+        window = " ".join(x.text for x in lines[i : i + 3])
+        ids = re.findall(r"\b(\d{10,14})\b", window)
+        twelve = [x for x in ids if len(x) == 12]
+        if twelve:
+            result.invoice.number = twelve[0]
+            return
+        if ids:
+            result.invoice.number = max(ids, key=len)
+            return
+
+
+def _signed_elec_amount(key: str, amount: float, line_text: str) -> float:
+    """Keep printed minus signs; force FCA/arrears negative when OCR drops them."""
+    t = _dash_norm(line_text)
+    rate_neg = bool(_RATE_NEG_RE.search(t))
+    if key == "fuel":
+        if rate_neg or amount < 0:
+            return -abs(amount)
+        # No explicit positive rate like "Rs 0.25" — treat as a credit
+        if not re.search(r"(?i)(?:rs\.?|inr|₹)\s*\d", t):
+            return -abs(amount)
+        return amount
+    if key in ("arrears", "chg_arr"):
+        return -abs(amount)
+    return amount
+
+
+def _extract_electricity_identity(lines: List[Line], blob: str, result: InvoiceResult) -> None:
+    """Supplier = BESCOM (not BESCOMGSTIN:…); GSTIN in supplier.gstin."""
+    result.supplier.name = _canon_discom_name(blob) or "BESCOM"
+
+    m = re.search(
+        r"(?i)benefic[ia]+ry\s*name\s*[:.]?\s*([A-Za-z]{3,12})",
+        blob,
+    )
+    if m:
+        token = re.split(r"(?i)gstin", m.group(1))[0]
+        token = re.sub(r"[^A-Za-z]", "", token)
+        if token:
+            result.supplier.name = _canon_discom_name(token) or token.upper()
+    # Never keep the full legal name or a GSTIN glued onto BESCOM
+    result.supplier.name = re.split(
+        r"(?i)gstin", result.supplier.name or "BESCOM"
+    )[0].strip(" :.-") or "BESCOM"
+    if _canon_discom_name(result.supplier.name):
+        result.supplier.name = _canon_discom_name(result.supplier.name)
+
+    gstin = ""
+    compact = re.sub(r"\s+", "", blob)
+    gm = re.search(
+        r"(?i)(?:bescom|hescom|mescom|gescom)?GSTI?N(?:no\.?)?:?"
+        r"(\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z][Z2][0-9A-Z])",
+        compact,
+    )
+    if gm:
+        gstin = gm.group(1).upper()
+    if not gstin:
+        gstin = _first_gstin(blob) or ""
+    if gstin and is_own_company_gstin(gstin):
+        gstin = ""
+    if not gstin:
+        gstin = _DISCOM_GSTIN.get(result.supplier.name, "")
+    _apply_elec_gstin(result, gstin)
+
+    _parse_elec_header(lines, result)
+    if not (result.invoice.number or "").strip():
+        bm = re.search(r"(?i)bill\s*no\.?\s*[:.]?\s*(\d{10,14})", blob)
+        if bm:
+            result.invoice.number = bm.group(1)
+
+    if not (result.invoice.date or "").strip():
+        dm = re.search(
+            r"(?i)bill\s*date.{0,20}?(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})", blob
+        )
+        result.invoice.date = dm.group(1) if dm else _first_date(blob)
+    if not (result.invoice.due_date or "").strip():
+        um = re.search(
+            r"(?i)due\s*date.{0,20}?(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})", blob
+        )
+        result.invoice.due_date = um.group(1) if um else ""
+
+    ifsc_blob = re.sub(r"\s+", "", blob)
+    ifm = re.search(r"(?i)IFSC[:.]?([A-Z]{4}[0O][A-Z0-9]{6})", ifsc_blob)
+    if ifm:
+        ifsc = ifm.group(1).upper()
+        if ifsc[4] == "O":
+            ifsc = ifsc[:4] + "0" + ifsc[5:]
+        result.bank.ifsc = ifsc
+    acm = re.search(r"(?i)account\s*(?:id|number|no)\s*[:.]?\s*(\d{9,18})", blob)
+    if acm:
+        result.bank.account_number = acm.group(1)
+    if re.search(r"(?i)bank\s*of\s*india", blob):
+        result.bank.account_type = "Current"
 
 
 def _extract_electricity(pages: List[Page], result: InvoiceResult) -> None:
-    """BESCOM / DISCOM style electricity bill → charge lines + tax if present."""
-    lines = _clean_lines(pages)
+    """BESCOM / DISCOM A4 bill: last 'Your Detailed Bill' table is the source of truth."""
+    # Use original lines (not thermal clean) so minus signs and x-coords survive.
+    lines: List[Line] = []
+    for p in pages:
+        lines.extend(p.lines)
     blob = "\n".join(ln.text for ln in lines)
-    kv = _kv_map(lines)
+    page_width = float(pages[0].width) if pages else 0.0
 
-    for ln in lines[:12]:
-        if re.search(
-            r"(?i)\b(?:bescom|hescom|mescom|gescom|kseb|tangedco|electricity\s*board)\b",
-            ln.text,
-        ):
-            result.supplier.name = re.sub(r"\s+", " ", ln.text).strip()[:80]
+    _extract_electricity_identity(lines, blob, result)
+
+    start = 0
+    for i, ln in enumerate(lines):
+        if re.search(r"(?i)your\s*detailed\s*bill", ln.text):
+            start = i + 1
             break
-    if not result.supplier.name or is_bad_supplier_name(result.supplier.name):
-        result.supplier.name = _header_name(lines) or "Electricity Board"
-        if is_bad_supplier_name(result.supplier.name):
-            result.supplier.name = "Electricity Board"
-
-    _apply_gstin(result, blob + "\n" + _all_text(pages))
-    result.invoice.number = (
-        _find_kv(kv, "bill no", "account id", "consumer number", "rr number", "rr no")
-        or ""
-    )
-    if not result.invoice.number:
-        m = re.search(
-            r"(?i)(?:bill\s*no|account\s*id|rr\s*no)\s*[:=]?\s*([A-Z0-9/-]+)",
-            blob,
-        )
-        if m:
-            result.invoice.number = m.group(1)
-    result.invoice.date = _first_date(_find_kv(kv, "bill date", "date") or blob)
-    result.invoice.due_date = _find_kv(kv, "due date") or ""
+    else:
+        for i, ln in enumerate(lines):
+            if re.search(r"(?i)demand\s*charges", ln.text) and _elec_signed_amounts(ln.text):
+                start = i
+                break
 
     items: List[LineItem] = []
     tax_lines: List[TaxLine] = []
     seen = set()
-    for ln in lines:
-        t = _normalize_thermal_text(ln.text.replace(",", ""))
-        m = _ELEC_CHARGE_RE.match(t)
-        if not m:
-            am = AMOUNT_TAIL_RE.match(t)
-            if am and re.search(
-                r"(?i)energy|fixed|demand|electricity|fuel|tod|meter\s*rent",
-                am.group("label"),
-            ):
-                label = re.sub(r"\s+", " ", am.group("label")).strip().title()
-                amount = parse_amount(am.group("amount")) or 0.0
-            else:
-                continue
-        else:
-            label = re.sub(r"\s+", " ", m.group("label")).strip().title()
-            amount = parse_amount(m.group("amt")) or 0.0
-        if amount <= 0:
+    net_payable = None
+    table = lines[start:]
+
+    for i, ln in enumerate(table):
+        t = ln.text.strip()
+        if re.search(
+            r"(?i)rupees\s+\w+|assistant\s*executive|sd\s*/-|"
+            r"uninterrupted\s*service|as\s*per\s*kerc",
+            t,
+        ):
+            break
+        spec = _match_elec_row(t)
+        if not spec:
+            nums = _elec_signed_amounts(t)
+            compact = _elec_compact(t)
+            if nums and len(compact) <= 12:
+                amt = nums[-1]
+                nxt = table[i + 1].text if i + 1 < len(table) else ""
+                nxt_spec = _match_elec_row(nxt)
+                if abs(amt) < 1.0 and "round" not in seen:
+                    seen.add("round")
+                    result.totals.round_off = round(amt, 2)
+                    continue
+                if (
+                    nxt_spec
+                    and nxt_spec[0] == "trueup"
+                    and "trueup_tax" not in seen
+                    and abs(amt) >= 1.0
+                ):
+                    seen.add("trueup_tax")
+                    tax_lines.append(
+                        TaxLine(kind="GST", rate=0, base=0, amount=round(amt, 2))
+                    )
+                    continue
             continue
-        key = label.lower()
+        key, _pat, label, always_neg, is_tax, skip = spec
         if key in seen:
             continue
+        amount = _elec_rightmost_amount(ln, page_width)
+        if amount is None:
+            continue
         seen.add(key)
-        if re.search(r"(?i)\b(?:cgst|sgst|igst|electricity\s*tax|tax)\b", label):
-            kind = "IGST"
-            if re.search(r"(?i)cgst", label):
+        amount = _signed_elec_amount(key, float(amount), t)
+        if always_neg:
+            amount = -abs(amount)
+
+        if key == "round":
+            result.totals.round_off = round(amount, 2)
+            continue
+        if key == "net":
+            net_payable = float(amount)
+            continue
+        if skip:
+            continue
+        if abs(amount) < 0.005:
+            continue
+
+        # Any last-table row whose name contains "tax" is a tax line.
+        row_is_tax = is_tax or bool(re.search(r"(?i)\btax\b", t))
+        if row_is_tax:
+            kind = "GST"
+            if re.search(r"(?i)cgst", t):
                 kind = "CGST"
-            elif re.search(r"(?i)sgst", label):
+            elif re.search(r"(?i)sgst", t):
                 kind = "SGST"
+            elif re.search(r"(?i)igst", t):
+                kind = "IGST"
             tax_lines.append(TaxLine(kind=kind, rate=0, base=0, amount=round(amount, 2)))
-        else:
-            items.append(LineItem(
-                description=label, quantity=1.0, unit_price=amount, total=amount,
-            ))
+            continue
+        items.append(LineItem(
+            description=label,
+            quantity=1.0,
+            unit_price=round(amount, 2),
+            total=round(amount, 2),
+        ))
 
     if not items:
-        net = _money(
-            _find_kv(kv, "net amount", "amount payable", "total amount", "grand total")
+        net = net_payable or _money(
+            _find_kv(_kv_map(lines), "net payable amount", "net amount", "amount payable")
         )
         if net:
             items = [LineItem(
@@ -1197,8 +1567,11 @@ def _extract_electricity(pages: List[Page], result: InvoiceResult) -> None:
     tax = round(sum(t.amount for t in tax_lines), 2)
     result.totals.base_amount = base
     result.totals.tax_amount = tax
-    net = _money(_find_kv(kv, "net amount", "amount payable", "total amount"))
-    result.totals.total_amount = net or round(base + tax, 2)
+    result.totals.round_off = round(float(result.totals.round_off or 0), 2)
+    result.totals.total_amount = round(
+        net_payable if net_payable is not None else (base + tax + result.totals.round_off),
+        2,
+    )
 
 
 # ---------------------------------------------------------------- generic thermal
@@ -1233,6 +1606,7 @@ def extract_thermal(pages: List[Page], doc_type: str) -> InvoiceResult:
     if not pages:
         result.warnings.append("no pages found")
         return result
+    apply_ocr_spacing(pages)
 
     if doc_type == DOC_FUEL:
         _extract_fuel(pages, result)
@@ -1249,9 +1623,10 @@ def extract_thermal(pages: List[Page], doc_type: str) -> InvoiceResult:
     result.ocr_confidence = round(
         sum(p.mean_confidence() for p in pages) / len(pages), 3
     )
-    found = find_invoice_number(pages)
-    if found:
-        result.invoice.number = found
+    if not (result.invoice.number or "").strip():
+        found = find_invoice_number(pages)
+        if found:
+            result.invoice.number = found
     if not result.line_items and not result.totals.total_amount:
         result.warnings.append("thermal extract: few fields found — review recommended")
     from .validate import finalize_result

@@ -1,19 +1,38 @@
 {
   "source_file": "sampleinvoice12.pdf",
+  "document_type": "electricity_bill",
   "supplier": {
-    "name": "Bangalore Electricity Supply Company Limited",
-    "gstin": ""
+    "name": "BESCOM",
+    "gstin": "29AACCB1412G1Z5"
   },
   "invoice": {
-    "number": "01-04-2026",
-    "date": "01-04-2026"
+    "number": "920019592392",
+    "date": "01-05-2026",
+    "due_date": "15-05-2026"
   },
   "totals": {
-    "base_amount": 0,
-    "tax_amount": 0,
-    "round_off": 0,
-    "total_amount": 0
+    "base_amount": 293798.28,
+    "tax_amount": 22345.69,
+    "round_off": 0.03,
+    "total_amount": 316144.0
   },
-  "line_items": [],
-  "notes": "SEEDED from batch_report — replace with true gold from the invoice image"
+  "line_items": [
+    {"description": "Demand Charges", "quantity": 1, "unit_price": 50400.0, "total": 50400.0},
+    {"description": "Energy Charges", "quantity": 1, "unit_price": 225389.74, "total": 225389.74},
+    {"description": "Fuel Cost Adjustment Charges", "quantity": 1, "unit_price": 8537.49, "total": 8537.49},
+    {"description": "Interest on Revenue", "quantity": 1, "unit_price": 1124.12, "total": 1124.12},
+    {"description": "P&G Surcharge", "quantity": 1, "unit_price": 11952.49, "total": 11952.49},
+    {"description": "Tariff Revision Arrears", "quantity": 1, "unit_price": 6351.0, "total": 6351.0},
+    {"description": "Late Payment Charge", "quantity": 1, "unit_price": 1608.37, "total": 1608.37},
+    {"description": "True up Charges", "quantity": 1, "unit_price": 18514.07, "total": 18514.07},
+    {"description": "Interest on ISD/ASD (IOD)", "quantity": 1, "unit_price": -33421.0, "total": -33421.0},
+    {"description": "TDS on IOD", "quantity": 1, "unit_price": 3342.0, "total": 3342.0}
+  ],
+  "tax_lines": [
+    {"kind": "GST", "rate": 0, "base": 0, "amount": 81.95},
+    {"kind": "GST", "rate": 0, "base": 0, "amount": 20285.08},
+    {"kind": "GST", "rate": 0, "base": 0, "amount": 312.39},
+    {"kind": "GST", "rate": 0, "base": 0, "amount": 1666.27}
+  ],
+  "notes": "BESCOM HT bill. Supplier short name BESCOM; GSTIN in gstin not name. Last table from Your Detailed Bill. Tax-named rows in tax_lines. Keep signed FCA/arrears/IOD."
 }

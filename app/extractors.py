@@ -14,7 +14,7 @@ from typing import List, Optional
 from .models import (
     InvoiceResult, LineItem, TaxLine,
 )
-from .ocr_engine import Line, Page, Word
+from .ocr_engine import Line, Page, Word, apply_ocr_spacing
 
 # ---------------------------------------------------------------- patterns
 
@@ -308,6 +308,46 @@ def _is_supplier_note_fragment(text: str) -> bool:
     return False
 
 
+_TOOL_AFTER_DIA_RE = re.compile(
+    r"(?i)(?:SC\s*REAMER|REAMER|DRILL|END\s*MILL|CUTTER|TAP\b|DIE\b|"
+    r"HSS|CARBIDE|INSERT|REAM|BORE|CHAMFER|COUNTER\s*SINK|MM\b)"
+)
+
+
+def _normalize_dia_text(text: str) -> str:
+    """Map diameter symbols / OCR lookalikes to the token ``dia``.
+
+    ø / ⌀ / ∅ are often read as ``0``, ``O``, or ``o``. Leaving that digit in
+    place breaks RM/tool matching (``03.91 SC REAMER`` ≠ ``dia 3.91``).
+    """
+    t = text or ""
+    # Real diameter glyphs
+    t = re.sub(r"[Øø⌀∅φΦ]", " dia ", t)
+    # Spelled forms already present
+    t = re.sub(r"(?i)\b(?:dia|diameter)\.?\b", " dia ", t)
+    # OCR: O3.91 / 03.91 / o3.91 / 0 3.91 just before a tool word → dia 3.91
+    t = re.sub(
+        r"(?i)(?<![A-Za-z0-9.])[O0oQ]\s*(\d+\.\d{1,3})\s*(?="
+        + _TOOL_AFTER_DIA_RE.pattern
+        + r")",
+        r" dia \1 ",
+        t,
+    )
+    # Same when the size stands alone after a peeled HSN: 8207 03.91 SCREAMER
+    t = re.sub(
+        r"(?i)(?<=\b8207)\s*[O0oQ]?\s*(\d+\.\d{1,3})\s*(?=SC|REAM)",
+        r" dia \1 ",
+        t,
+    )
+    # Glued "91SCREAMER" / "SCREAMER" → keep size + "SC REAMER"
+    t = re.sub(r"(?i)\bSCREAMER\b", "SC REAMER", t)
+    t = re.sub(r"(?i)(\d)(SC\s*REAMER)", r"\1 \2", t)
+    # Bare "91 SC REAMER" after HSN 8207 with a missing integer → leave as-is;
+    # size recovery needs the leading digit which DIA glyph usually preserves.
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
 def _clean_item_description(text: str) -> str:
     """Keep only the proper item name — strip supplier notes and OCR junk.
 
@@ -322,6 +362,7 @@ def _clean_item_description(text: str) -> str:
     t = (text or "").strip()
     if not t:
         return ""
+    t = _normalize_dia_text(t)
     # HSN/SAC codes belong in their own column — never in the item name.
     t = re.sub(
         r"(?i)^\s*(?:hsn|sac)(?:\s*/\s*(?:hsn|sac))?\s*[/:#-]?\s*",
@@ -332,7 +373,15 @@ def _clean_item_description(text: str) -> str:
     t = re.sub(r"^\s*\d{8}", "", t)
     # 6-digit heading when not the start of a longer numeric code
     t = re.sub(r"^\s*\d{6}(?=\D)", "", t)
+    # 4-digit chapter (tools 8207) when followed by dia / size / letters
+    t = re.sub(
+        r"(?i)^\s*8207(?=\s*(?:dia|[O0oQ]?\d|SC|REAM|[A-Za-z]))",
+        "",
+        t,
+    )
     t = t.lstrip(" .:;-|/\\")
+    # Re-run DIA after HSN peel (820703.91 → 03.91 → dia 3.91)
+    t = _normalize_dia_text(t)
     # Glued drawing/part code + name: B401000HEAD → B401000 HEAD
     t = re.sub(r"\b([A-Z]?\d{4,})([A-Z][A-Za-z]{2,})", r"\1 \2", t)
 
@@ -340,7 +389,8 @@ def _clean_item_description(text: str) -> str:
     # (do not strip sizes like 2 Inch, 2MM, 1F921)
     t = re.sub(r"^\s*\d{1,2}\s*[|.)\-:]\s*", "", t)
     t = re.sub(
-        r"^\s*\d{1,2}\s+(?!(?:inch|in\b|mm\b|cm\b|mtr|metres?|meters?|ft\b|\"))",
+        r"^\s*\d{1,2}\s+(?!(?:inch|in\b|mm\b|cm\b|mtr|metres?|meters?|ft\b|"
+        r"sc\b|reamer|drill|dia\b|hss|carbide|tap\b|die\b|\"))",
         "",
         t,
         flags=re.IGNORECASE,
@@ -348,6 +398,9 @@ def _clean_item_description(text: str) -> str:
     t = re.sub(r"^\d(?=[A-Z][a-z]{2,})", "", t)  # 1Housing
     t = re.sub(r"^\d(?=[A-Z]{4,})", "", t)  # 1HOUSING
 
+    # SAC/HSN code labels glued into the name (keep the product words)
+    t = re.sub(r"(?i)\b(?:hsn|sac)\s*(?:code)?\s*:?\s*\d{4,8}\b", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
     # Hard cut at supplier-note anchors (everything from that point is clutter)
     m = _SUPPLIER_NOTE_CUT_RE.search(t)
     if m:
@@ -691,10 +744,11 @@ def extract_supplier(pages: List[Page], result: InvoiceResult) -> None:
         if sum(c.isalpha() for c in t) < 5:
             continue
         # Peel right-side Tally columns glued onto the letterhead line
+        # Split glued "BESCOMGSTIN:29…" as well as spaced "BESCOM GSTIN No."
         cand = _clean_value(re.split(
-            r"\bGSTIN\b|\bGST\b|\bInvoice\b|\bIRN\b|\bACK\b|\bDated\b|"
+            r"(?i)gstin|\bGST\b|\bInvoice\b|\bIRN\b|\bACK\b|\bDated\b|"
             r"\bDelivery\b|\bReference\b|\bBuyer's?\b",
-            t, flags=re.IGNORECASE)[0])
+            t)[0])
         cand = EMAIL_RE.sub(" ", cand)
         cand = _normalize_supplier_name(cand)
         if not cand or is_bad_supplier_name(cand):
@@ -882,13 +936,27 @@ INV_NUM_BLACKLIST = {
 # Labels that introduce an invoice / bill number (not e-way / DC / PO).
 _INV_LABEL_RE = re.compile(
     r"(?i)"
-    r"(?:tax\s*)?inv(?:oice)?\.?\s*(?:no|num|number|#)\.?"
+    r"(?:tax\s*|gst\s*)?inv[a-z]{0,4}\.?\s*(?:no\.?|num(?:ber)?|#)"
     r"|invoice\s*(?:#|number)"
-    r"|(?<![A-Za-z])inv\.?\s*no\.?"
+    r"|(?<![A-Za-z])inv\.?\s*(?:no\.?|num(?:ber)?|#)"
     r"|bill\s*(?:no|number|#)\.?"
     r"|cash\s*memo(?:\s*no\.?)?"
     r"|doc(?:ument)?\s*no\.?"
     r"|voucher\s*no\.?"
+)
+
+# High-confidence invoice-number shapes (FY, INV- prefix, slash serials).
+_INV_FY_RE = re.compile(
+    r"\b((?:20)?\d{2}-\d{2}/\d{1,6})\b"
+)
+_INV_INV_PREFIX_RE = re.compile(
+    r"(?i)\b(INV[./-]?\d{1,10}(?:[./-]\d{1,6})?)\b"
+)
+_INV_PREFIX_SLASH_RE = re.compile(
+    r"\b([A-Z]{1,8}(?:[/-]\d{1,8}){1,3}(?:[/-](?:20)?\d{2}-\d{2})?)\b"
+)
+_INV_SLASH_SERIAL_RE = re.compile(
+    r"\b(\d{1,6}/\d{1,8}(?:/\d{1,8})?)\b"
 )
 
 _INV_LABEL_SKIP_RE = re.compile(
@@ -975,7 +1043,7 @@ def _clean_inv_candidate(raw: str) -> Optional[str]:
     t = (raw or "").strip(" \t.:;|")
     t = re.sub(r"\s+", "", t)
     t = re.sub(
-        r"(?i)^(?:(?:tax)?inv(?:oice)?\.?(?:no|num|number|#)?|bill(?:no|number|#)?)\s*[:.\-]*",
+        r"(?i)^(?:(?:tax)?inv(?:oice)?\.?\s*(?:no|num|number|#)|bill(?:\s*)?(?:no|number|#))\s*[:.\-]*",
         "",
         t,
     )
@@ -997,8 +1065,11 @@ def _clean_inv_candidate(raw: str) -> Optional[str]:
         return None
     if re.fullmatch(r"[A-Za-z][A-Za-z-]*", t):
         return None
-    if DATE_RE.fullmatch(t) or DATE_RE.search(t) and not re.search(r"[A-Za-z].*\d", t):
-        return None
+    if not _inv_shape_kind(t):
+        if DATE_RE.fullmatch(t) or (
+            DATE_RE.search(t) and not re.search(r"[A-Za-z].*\d", t)
+        ):
+            return None
     if GSTIN_RE.search(t.upper()):
         return None
     if re.fullmatch(r"[0-9a-f]{16,}", t, re.I):  # IRN fragment
@@ -1008,6 +1079,61 @@ def _clean_inv_candidate(raw: str) -> Optional[str]:
     if not re.search(r"\d", t):
         return None
     return t
+
+
+def _squash_inv_text(text: str) -> str:
+    """Collapse spaces around / and - so '2026-27 / 145' stays one token."""
+    return re.sub(r"\s*([/-])\s*", r"\1", text or "")
+
+
+def _looks_like_date_inv_token(cand: str) -> bool:
+    t = (cand or "").strip()
+    # FY invoice numbers look like dates to DATE_RE (26-27/12)
+    if re.fullmatch(r"(?:20)?\d{2}-\d{2}/\d{1,6}", t):
+        return False
+    if DATE_RE.fullmatch(t):
+        return True
+    # 01/04, 1/4/26, 01/04/2026 — not invoice serials
+    m = re.fullmatch(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", t)
+    if not m:
+        return False
+    a, b = int(m.group(1)), int(m.group(2))
+    if m.group(3):
+        return 1 <= a <= 31 and 1 <= b <= 12
+    return 1 <= a <= 31 and 1 <= b <= 12
+
+
+def _inv_shape_kind(cand: str) -> str:
+    t = (cand or "").strip()
+    if not t:
+        return ""
+    if _INV_FY_RE.fullmatch(t) or re.fullmatch(r"(?:20)?\d{2}-\d{2}/\d{1,6}", t):
+        return "fy"
+    if _INV_INV_PREFIX_RE.fullmatch(t):
+        return "inv_prefix"
+    if re.fullmatch(r"[A-Z]{1,8}(?:[/-]\d{1,8}){1,3}", t, re.I):
+        return "prefix_slash"
+    if re.fullmatch(r"\d{1,6}/\d{1,8}(?:/\d{1,8})?", t) and not _looks_like_date_inv_token(t):
+        return "slash_serial"
+    return ""
+
+
+def _iter_inv_shapes(text: str) -> List[str]:
+    blob = _squash_inv_text(text)
+    out: List[str] = []
+    for rx in (
+        _INV_FY_RE,
+        _INV_INV_PREFIX_RE,
+        _INV_PREFIX_SLASH_RE,
+        _INV_SLASH_SERIAL_RE,
+    ):
+        for m in rx.finditer(blob):
+            tok = m.group(1)
+            if _looks_like_date_inv_token(tok):
+                continue
+            if tok not in out:
+                out.append(tok)
+    return out
 
 
 def _inv_num_score(cand: str, *, how: str, page: Page, word: Optional[Word] = None) -> float:
@@ -1022,10 +1148,20 @@ def _inv_num_score(cand: str, *, how: str, page: Page, word: Optional[Word] = No
         score += 42
     elif how == "regex":
         score += 28
+    elif how == "shape":
+        score += 32
     elif how == "top_right":
         score += 18
-    # Typical Indian GST numbers: C/26-27/297, SRE/4952, IP-009/26-27
-    if re.search(r"\d{2}-\d{2}", cand) or "/" in cand:
+    kind = _inv_shape_kind(cand)
+    if kind == "fy":
+        score += 40
+    elif kind == "inv_prefix":
+        score += 36
+    elif kind == "slash_serial":
+        score += 28
+    elif kind == "prefix_slash":
+        score += 24
+    elif re.search(r"\d{2}-\d{2}", cand) or "/" in cand:
         score += 22
     if re.search(r"(?i)\b(?:inv|gst|in)-\d", cand):
         score += 12
@@ -1115,13 +1251,16 @@ def find_invoice_number(pages: List[Page]) -> str:
                         break  # e-Way Bill No. starts the next column
                     after.append(w.text)
                 if after:
-                    add("".join(after[:2]), "same_line", page, lab)
+                    joined = _squash_inv_text(" ".join(after[:4]))
+                    add(joined.split()[0] if joined else "", "same_line", page, lab)
+                    for shape in _iter_inv_shapes(joined):
+                        add(shape, "same_line", page, lab)
                 break
 
         # Whole-page regex (covers "Inv. No.: 26GSTPRY-926" anywhere)
-        blob = page.text
+        blob = _squash_inv_text(page.text)
         for m in re.finditer(
-            r"(?i)(?:(?:tax\s*)?inv(?:oice)?\.?\s*(?:no|num|number|#)\.?"
+            r"(?i)(?:(?:tax\s*|gst\s*)?inv[a-z]{0,4}\.?\s*(?:no\.?|num(?:ber)?|#)"
             r"|bill\s*(?:no|number|#)\.?)\s*[:.\-]?\s*"
             r"([A-Z0-9][A-Z0-9/_-]{2,28})",
             blob,
@@ -1133,12 +1272,24 @@ def find_invoice_number(pages: List[Page]) -> str:
                 continue
             add(m.group(1), "regex", page)
 
+        # Shape harvest: INV-123, 2026-27/45, SRE/4952, 245/18 — header first
+        for ln in page.lines:
+            if _INV_LABEL_SKIP_RE.search(ln.text) and not _INV_LABEL_RE.search(ln.text):
+                continue
+            if re.search(
+                r"(?i)\b(?:hsn|sac|cgst|sgst|igst|utgst|qty|quantity|rate|amount)\b",
+                ln.text,
+            ) and not _INV_LABEL_RE.search(ln.text):
+                continue
+            for shape in _iter_inv_shapes(ln.text):
+                add(shape, "shape", page, ln.words[0] if ln.words else None)
+
         # Top-right tokens that already look like GST invoice numbers
         for w in words:
             if w.cy > page.height * 0.38 or w.cx < page.width * 0.48:
                 continue
-            tok = w.text.split()[0]
-            if re.search(r"\d{2}-\d{2}|[A-Z]{1,5}[/-]\d", tok):
+            tok = _squash_inv_text(w.text).split()[0]
+            if _inv_shape_kind(tok) or re.search(r"\d{2}-\d{2}|[A-Z]{1,5}[/-]\d", tok):
                 add(tok, "top_right", page, w)
 
     if not scored:
@@ -1218,6 +1369,10 @@ HEADER_TOKENS = {
         r"item\s*rate|uomrate|uom\s*rate|\brate\b",
         r"price",
     ],
+    "discount": [
+        r"disc(?:ount)?\s*%|disc%|\bdiscount\b",
+        r"\bdisc\b",
+    ],
     "packing": [
         r"pack(?:ing|aging)|p\s*&\s*f|p\.?\s*&?\s*f\.?|forwarding",
         None,
@@ -1233,9 +1388,10 @@ HEADER_TOKENS = {
     ],
 }
 
-# Words that sit in tax-column bands — avoid treating them as item rate/amount
+# Words that sit in tax-column bands — avoid treating them as item rate/amount.
+# Discount is its own column (see HEADER_TOKENS), so it is NOT tax noise.
 _TAX_HEADER_NOISE_RE = re.compile(
-    r"cgst|sgst|igst|utgst|\btax\b|discount",
+    r"cgst|sgst|igst|utgst|\btax\b",
     re.IGNORECASE,
 )
 
@@ -1429,7 +1585,7 @@ _TAX_ROW_RE = re.compile(
     r"add\s*:?\s*(?:igst|cgst|sgst|utgst)|"
     r"total\s*(?:tax|gst|igst|cgst|sgst|utgst)|"
     r"tax\s*amount|gst\s*amount|"
-    r"round\s*off|"
+    r"round\s*off|rounding(?:\s*adjustment)?|(?<!cost\s)\badjustments?\b|"
     r"taxable\s*(?:amt|amount|value)|"
     r"\d+(?:\.\d+)?\s*%\s*(?:of\b|cgst|sgst|igst|utgst|gst)",
     re.IGNORECASE,
@@ -1542,9 +1698,15 @@ def _extract_line_items_from_page(
         for w in ln.words:
             cells[band_of(w)].append(w)
 
-        def _col_vals(role: str) -> List[float]:
+        def _col_vals(role: str, near_only: bool = False) -> List[float]:
+            """Numbers in a column. near_only keeps tokens close to the header center
+            so Calibration/Repair bleed does not inflate qty."""
             out: List[float] = []
+            cx = col_x.get(role)
+            margin = max(page.width * 0.045, 36.0)
             for w in cells.get(role, []):
+                if near_only and cx is not None and abs(w.cx - cx) > margin:
+                    continue
                 raw = w.text.strip()
                 # ".150" is OCR for 150; keep 0.150 as well and let reconciliation choose.
                 if re.fullmatch(r"\.\d{2,4}", raw):
@@ -1554,9 +1716,12 @@ def _extract_line_items_from_page(
                 out.extend(_values_in_token(w.text, role))
             return out
 
-        qty_v = _col_vals("qty")
-        rate_v = _col_vals("rate")
-        amt_v = [a for a in _col_vals("amount") if a > 0]
+        qty_v = _col_vals("qty", near_only=True) or _col_vals("qty")
+        rate_v = _col_vals("rate", near_only=True) or _col_vals("rate")
+        disc_v = _col_vals("discount", near_only=True) or _col_vals("discount")
+        amt_v = [a for a in (_col_vals("amount", near_only=True) or _col_vals("amount")) if a > 0]
+        # Disc% column is almost always 0–100; drop GST impostors that bled in.
+        disc_v = [d for d in disc_v if 0 <= d <= 100]
         # Qty often OCR-glued into the HSN cell: "39201019 5.000KGS"
         if not qty_v and cells.get("hsn"):
             for w in cells["hsn"]:
@@ -1583,6 +1748,12 @@ def _extract_line_items_from_page(
             exploded = _explode_qty_rate_amount(w.text)
             if exploded:
                 break
+
+        discount = 0.0
+        if disc_v:
+            # Prefer a non-zero Disc%/₹ when present; else keep the printed 0.
+            non_zero = [d for d in disc_v if d > 0]
+            discount = float(non_zero[0] if non_zero else disc_v[0])
 
         if exploded:
             qty, price, total = exploded
@@ -1619,8 +1790,19 @@ def _extract_line_items_from_page(
                         qty_v,
                         key=lambda q: min(abs(q * price - a) for a in targets) if q else 1e18,
                     )
+                elif total and not price:
+                    # No rate column: prefer the qty that yields a plausible unit
+                    # rate. When both 6 and 190 divide 1140, pick the smaller
+                    # count (Calibration bleed into the qty band).
+                    def _qty_score(q: float) -> tuple:
+                        if not q:
+                            return (1e18, 1e18)
+                        rate = total / q
+                        tidy = abs(rate - round(rate, 2))
+                        return (tidy, q)  # smaller qty wins ties
+                    qty = min(qty_v, key=_qty_score)
                 else:
-                    qty = max(qty_v)
+                    qty = min(qty_v)  # prefer count over a bled charge figure
 
             # Rate column also held the taxable value ("Rate / Taxable Value"
             # read as one header). qty × unit rate = that larger number.
@@ -1768,7 +1950,91 @@ def _extract_line_items_from_page(
                 recovered.append(w.text)
             desc_text = _clean_item_description(" ".join(recovered))
 
-        if total or price:
+        # STRICT: row count comes only from matching qty+amount pairs.
+        # Do not invent extra rows from a lone second qty or amount.
+        qty_positive = [q for q in qty_v if q and q > 0]
+        amt_positive = [a for a in amt_v if a and a > 0]
+        n_qty = len(qty_positive)
+        n_amt = len(amt_positive)
+        # Only split when the sheet clearly shows N qty cells AND N amount cells.
+        multi_n = n_qty if (n_qty >= 2 and n_amt >= 2 and n_qty == n_amt) else 0
+
+        def _make_item(q, r, a, disc, name: str) -> LineItem:
+            line_round = 0.0
+            if q and r and a:
+                expected = round(float(q) * float(r), 2)
+                # Absolute discount: qty×rate − disc ≈ amount
+                if disc and disc > 0 and disc <= expected:
+                    expected_abs = round(expected - disc, 2)
+                    if _close_money(expected_abs, a):
+                        expected = expected_abs
+                    else:
+                        # Disc% : qty×rate×(1 − d/100) ≈ amount
+                        expected_pct = round(expected * (1.0 - disc / 100.0), 2)
+                        if _close_money(expected_pct, a):
+                            expected = expected_pct
+                delta = round(float(a) - expected, 2)
+                if abs(delta) >= 0.01 and abs(delta) <= max(2.0, 0.02 * abs(a)):
+                    line_round = delta
+            return LineItem(
+                description=name,
+                quantity=q or 0.0,
+                unit_price=r or 0.0,
+                total=a or 0.0,
+                discount=float(disc or 0.0),
+                round_off=line_round,
+            )
+
+        # STRICT gate: a goods row needs amount, or qty+rate. Qty alone is not a row.
+        has_economics = bool(
+            (total and total > 0)
+            or (qty and qty > 0 and price and price > 0)
+            or (price and price > 0 and total and total > 0)
+        )
+        if has_economics:
+            if desc_text and META_ROW_RE.search(desc_text):
+                continue
+            if desc_text and re.search(r"^(?:your\s*dc|narration)\b", desc_text, re.IGNORECASE):
+                continue
+            if (
+                desc_text
+                and re.search(r"^labour\s*jobwork\s*services\b", desc_text, re.IGNORECASE)
+                and not total and not price
+            ):
+                continue
+            if total == 0 and price == 0 and not qty:
+                continue
+
+            if multi_n >= 2:
+                names = _split_row_descriptions(desc_text, multi_n)
+                rates = rate_v if len(rate_v) >= multi_n else (
+                    [price] * multi_n if price else [0.0] * multi_n
+                )
+                discs = disc_v if len(disc_v) >= multi_n else [discount] * multi_n
+                qtys = qty_positive if len(qty_positive) >= multi_n else (
+                    [qty] * multi_n if qty else [0.0] * multi_n
+                )
+                amts = amt_positive if len(amt_positive) >= multi_n else (
+                    [total] * multi_n if total else [0.0] * multi_n
+                )
+                for i in range(multi_n):
+                    name = names[i] if i < len(names) else (desc_text or "")
+                    if not name and current is not None and not _line_item_complete(current) and i == 0:
+                        name = current.description
+                    it = _make_item(
+                        qtys[i] if i < len(qtys) else 0.0,
+                        rates[i] if i < len(rates) else price,
+                        amts[i] if i < len(amts) else 0.0,
+                        discs[i] if i < len(discs) else discount,
+                        name,
+                    )
+                    if not it.description and not it.total and not it.quantity:
+                        continue
+                    items.append(it)
+                    current = it
+                prev_y = ln.cy
+                continue
+
             if not desc_text:
                 # Economics-only: fill the open row, or start a new one when
                 # the previous item is already complete (AGN 4-row → 1-row bug).
@@ -1777,6 +2043,8 @@ def _extract_line_items_from_page(
                         current.quantity = qty
                     if price and not current.unit_price:
                         current.unit_price = price
+                    if discount and not current.discount:
+                        current.discount = discount
                     if total and (
                         not current.total
                         or (
@@ -1788,41 +2056,29 @@ def _extract_line_items_from_page(
                         current.total = total
                     if current.quantity and current.unit_price and current.total:
                         exp = round(current.quantity * current.unit_price, 2)
+                        if current.discount and current.discount <= exp:
+                            if _close_money(exp - current.discount, current.total):
+                                exp = round(exp - current.discount, 2)
+                            else:
+                                exp_pct = round(exp * (1.0 - current.discount / 100.0), 2)
+                                if _close_money(exp_pct, current.total):
+                                    exp = exp_pct
                         dlt = round(current.total - exp, 2)
                         if abs(dlt) >= 0.01 and abs(dlt) <= max(2.0, 0.02 * abs(current.total)):
                             current.round_off = dlt
                     prev_y = ln.cy
                     continue
-            if desc_text and META_ROW_RE.search(desc_text):
-                continue
-            if desc_text and re.search(r"^(?:your\s*dc|narration)\b", desc_text, re.IGNORECASE):
-                continue
-            # Category header rows with no economics (e.g. "Labour Jobwork Services")
-            if (
-                desc_text
-                and re.search(r"^labour\s*jobwork\s*services\b", desc_text, re.IGNORECASE)
-                and not total and not price
-            ):
-                continue
-            if total == 0 and price == 0:
-                continue
-            line_round = 0.0
-            if qty and price and total:
-                expected = round(float(qty) * float(price), 2)
-                delta = round(float(total) - expected, 2)
-                # Expose paisa / rounding gap so ERP can tally qty×rate vs amount
-                if abs(delta) >= 0.01 and abs(delta) <= max(2.0, 0.02 * abs(total)):
-                    line_round = delta
-            current = LineItem(
-                description=desc_text or (current.description if current and not _line_item_complete(current) else ""),
-                quantity=qty,
-                unit_price=price,
-                total=total,
-                round_off=line_round,
+
+            name = desc_text or (
+                current.description if current and not _line_item_complete(current) else ""
             )
+            current = _make_item(qty, price, total, discount, name)
             items.append(current)
             prev_y = ln.cy
         elif desc_text and len(desc_text) > 2:
+            # Description wraps only attach to an open (incomplete) row.
+            # Never open a new row from description alone — row count is driven
+            # by qty/amount columns, which stops 1-item → 2-duplicate shells.
             if META_ROW_RE.search(desc_text) or _is_supplier_note_fragment(desc_text):
                 continue
             cleaned = _clean_item_description(desc_text)
@@ -1835,13 +2091,31 @@ def _extract_line_items_from_page(
                     (current.description + " " + cleaned).strip()
                 )
                 prev_y = ln.cy
-            elif current is None or _line_item_complete(current):
-                # New item whose qty/rate is on the next OCR line
-                current = LineItem(description=cleaned, quantity=0, unit_price=0, total=0)
-                items.append(current)
-                prev_y = ln.cy
 
     return items
+
+
+def _split_row_descriptions(desc: str, n: int) -> List[str]:
+    """Split a glued description into ``n`` names when OCR merged two item rows."""
+    text = (desc or "").strip()
+    if n <= 1:
+        return [text]
+    if not text:
+        return [""] * n
+    # Prefer splits on diameter sizes: "dia 3.91 SC REAMER dia 4.91 SC REAMER"
+    chunks = re.findall(
+        r"(?i)(?:\bdia\s+)?\d+\.\d{1,3}\s+(?:SC\s*)?REAMER",
+        text,
+    )
+    if len(chunks) == n:
+        return [_clean_item_description(c) for c in chunks]
+    # Serial-number splits: "1 … 2 …"
+    parts = re.split(r"(?=(?<!\d)\d{1,2}\s+[A-Za-zØø⌀dia])", text)
+    parts = [_clean_item_description(p) for p in parts if p and p.strip()]
+    if len(parts) == n:
+        return parts
+    # Fall back: same name on every economics row (user can edit; keep qtys separate)
+    return [text] * n
 
 
 # Handling / packing / freight rows — treat as qty 1 × rate = amount
@@ -1865,12 +2139,180 @@ CHARGE_LABEL_RE = re.compile(
 _CHARGE_STOP_RE = re.compile(
     r"(?i)\b(?:cgst|sgst|igst|utgst|taxable|grand\s*total|bill\s*total|"
     r"invoice\s*total|total\s*tax|tax\s*amount|round\s*off|"
+    r"rounding(?:\s*adjustment)?|\badjustments?\b|"
     r"amount\s*chargeable|amount\s*payable|in\s*words)\b"
 )
 
 
 def _is_charge_description(text: str) -> bool:
     return bool(CHARGE_LABEL_RE.search(text or ""))
+
+
+def _size_key(desc: str) -> str:
+    m = re.search(r"(?i)\bdia\s+(\d+(?:\.\d+)?)", desc or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"(?i)(\d+\.\d{1,3})\s+(?:SC\s*)?REAM", desc or "")
+    return m.group(1) if m else ""
+
+
+def _line_item_acceptable(it: LineItem) -> bool:
+    """Strict acceptance: real name + usable economics (qty+rate or amount)."""
+    desc = (it.description or "").strip()
+    if not desc or len(desc) < 2:
+        return False
+    if not re.search(r"[A-Za-z]{2,}", desc):
+        return False
+    if _is_junk_line_item(it):
+        return False
+    q = float(it.quantity or 0)
+    r = float(it.unit_price or 0)
+    a = float(it.total or 0)
+    is_charge = _is_charge_description(desc)
+    if is_charge:
+        return a > 0 or r > 0
+    # Goods: require amount, or qty+rate that can form an amount
+    if a > 0 and (q > 0 or r > 0 or is_charge):
+        return True
+    if q > 0 and r > 0:
+        return True
+    # Amount-only goods (no qty/rate columns) — only if amount is substantial
+    if a > 0 and q <= 0 and r <= 0:
+        return a >= 1.0
+    return False
+
+
+def _econ_fingerprint(it: LineItem) -> tuple:
+    return (
+        round(float(it.quantity or 0), 3),
+        round(float(it.unit_price or 0), 4),
+        round(float(it.total or 0), 2),
+        _size_key(it.description or ""),
+    )
+
+
+def _dedupe_economic_twins(items: List[LineItem]) -> List[LineItem]:
+    """Drop exact duplicate economics rows that only differ by a garbled name.
+
+    Distinct sizes (dia 3.91 vs dia 4.91) are kept even when qty/rate match.
+    """
+    if len(items) < 2:
+        return items
+
+    out: List[LineItem] = []
+    for it in items:
+        twin = None
+        for prev in out:
+            if (
+                abs(float(prev.quantity or 0) - float(it.quantity or 0)) < 0.001
+                and abs(float(prev.unit_price or 0) - float(it.unit_price or 0)) < 0.01
+                and abs(float(prev.total or 0) - float(it.total or 0)) < 0.05
+            ):
+                sk_a, sk_b = _size_key(prev.description), _size_key(it.description)
+                if sk_a and sk_b and sk_a != sk_b:
+                    continue
+                twin = prev
+                break
+        if twin is None:
+            out.append(it)
+            continue
+        # Keep the longer / clearer description
+        if len(it.description or "") > len(twin.description or ""):
+            twin.description = it.description
+        if not twin.discount and it.discount:
+            twin.discount = it.discount
+    return out
+
+
+def _count_table_econ_anchors(
+    page: Page,
+    lines: List[Line],
+    start_idx: int,
+    col_x: dict,
+) -> int:
+    """How many table rows have a qty or amount cell (strict row budget)."""
+    if not col_x:
+        return 0
+    tax_x = _tax_zone_x(lines, start_idx)
+    bands = _column_bands(col_x, page.width, tax_x)
+    qty_band = next(((l, r) for n, l, r in bands if n == "qty"), None)
+    amt_band = next(((l, r) for n, l, r in bands if n == "amount"), None)
+    rate_band = next(((l, r) for n, l, r in bands if n == "rate"), None)
+    count = 0
+    for ln in lines[start_idx:]:
+        if _is_table_end(ln):
+            break
+        if _is_item_table_header_row(ln) or _SUBTOTAL_ROW_RE.search(ln.text.strip()):
+            continue
+        if _TAX_ROW_RE.search(ln.text) and not _row_looks_like_goods_line(ln):
+            break
+        has_qty = has_amt = has_rate = False
+        for w in ln.words:
+            vals = _values_in_token(w.text, "amount") or cell_numbers(w.text)
+            pos = [v for v in vals if v and v > 0 and not _is_gst_percent(v)]
+            if not pos:
+                continue
+            if qty_band and qty_band[0] <= w.cx < qty_band[1]:
+                has_qty = True
+            if amt_band and amt_band[0] <= w.cx < amt_band[1]:
+                has_amt = True
+            if rate_band and rate_band[0] <= w.cx < rate_band[1]:
+                has_rate = True
+        # Prefer amount anchors; fall back to qty. Rate alone is never a row.
+        if has_amt or has_qty:
+            # Skip continuation crumbs that only repeat a qty unit with no name
+            if not re.search(r"[A-Za-z]{3,}", ln.text or "") and not has_amt:
+                continue
+            count += 1
+    return count
+
+
+def _enforce_strict_line_count(
+    items: List[LineItem],
+    expected: Optional[int],
+) -> List[LineItem]:
+    """Keep only acceptable rows; if we overshot the qty/amount anchor count, trim."""
+    goods: List[LineItem] = []
+    charges: List[LineItem] = []
+    for it in items:
+        if not _line_item_acceptable(it):
+            continue
+        if _is_charge_description(it.description):
+            charges.append(it)
+        else:
+            goods.append(it)
+
+    goods = _dedupe_economic_twins(goods)
+
+    # Drop near-duplicate names with empty/weak economics already filtered;
+    # if still more goods than table anchors, drop worst-scoring extras.
+    if expected is not None and expected > 0 and len(goods) > expected:
+        def score(it: LineItem) -> tuple:
+            q, r, a = float(it.quantity or 0), float(it.unit_price or 0), float(it.total or 0)
+            recon = 0
+            if q > 0 and r > 0 and a > 0 and _close_money(q * r, a):
+                recon = 1
+            return (
+                recon,
+                1 if a > 0 else 0,
+                1 if q > 0 and r > 0 else 0,
+                len(it.description or ""),
+            )
+        ranked = sorted(enumerate(goods), key=lambda pair: score(pair[1]), reverse=True)
+        keep_idx = sorted(i for i, _ in ranked[:expected])
+        goods = [goods[i] for i in keep_idx]
+
+    # Deduplicate identical fingerprints (same qty/rate/amount/size)
+    seen_fp = set()
+    uniq_goods: List[LineItem] = []
+    for it in goods:
+        fp = _econ_fingerprint(it)
+        if fp in seen_fp and fp != (0.0, 0.0, 0.0, ""):
+            continue
+        seen_fp.add(fp)
+        uniq_goods.append(it)
+
+    return uniq_goods + charges
 
 
 def _normalize_charge_item(it: LineItem) -> LineItem:
@@ -1969,6 +2411,17 @@ def _is_tax_line_item_desc(desc: str) -> bool:
     t = (desc or "").strip()
     if not t:
         return False
+    # "SAC Code: 998898" glued onto a real product name is not a tax row.
+    t_no_sac = re.sub(r"(?i)\b(?:hsn|sac)\s*(?:code)?\s*:?\s*\d{4,8}\b", " ", t)
+    t_no_sac = re.sub(r"\s+", " ", t_no_sac).strip()
+    if re.search(r"[A-Za-z]{3,}", t_no_sac) and re.search(
+        r"(?i)\b(?:hsn|sac)\s*(?:code)?\b", t
+    ) and not re.search(
+        r"(?i)\b(?:cgst|sgst|igst|utgst|output\s*tax|output\s*gst|"
+        r"total\s*tax|tax\s*amount|gst\s*amount|round\s*off)\b",
+        t,
+    ):
+        return False
     if re.search(
         r"(?i)\b(?:cgst|sgst|igst|utgst|output\s*tax|output\s*gst|"
         r"total\s*tax|tax\s*amount|gst\s*amount|taxable\s*(?:amt|amount|value)|"
@@ -2031,6 +2484,12 @@ def _is_junk_line_item(it: LineItem) -> bool:
     # Empty economics (no qty, rate, or amount)
     if not it.total and not it.quantity and not it.unit_price:
         return True
+    # Qty with no rate and no amount is not a finished goods row
+    if it.quantity and not it.unit_price and not it.total:
+        return True
+    # Rate with no qty and no amount is incomplete noise
+    if it.unit_price and not it.quantity and not it.total:
+        return True
     return False
 
 
@@ -2083,6 +2542,7 @@ def extract_line_items(
     col_x: Optional[dict] = None
     last_header_idx: Optional[int] = None
     last_page_for_header: Optional[Page] = None
+    expected_rows = 0
 
     for page_i, page in enumerate(pages):
         lines = page.lines
@@ -2109,18 +2569,25 @@ def extract_line_items(
         else:
             continue
 
+        expected_rows += _count_table_econ_anchors(page, lines, start_idx, col_x)
         items.extend(_extract_line_items_from_page(page, lines, start_idx, col_x))
 
     cleaned: List[LineItem] = []
     for it in items:
         it.description = _clean_item_description(it.description)
-        if _is_junk_line_item(it):
-            continue
         if _is_charge_description(it.description):
             it = _normalize_charge_item(it)
         else:
             it = _normalize_amount_only_item(it)
+        if not _line_item_acceptable(it):
+            continue
         cleaned.append(it)
+
+    # Cap goods rows to the number of qty/amount anchors on the sheet
+    cleaned = _enforce_strict_line_count(
+        cleaned,
+        expected_rows if expected_rows > 0 else None,
+    )
 
     # Post-pass: packing/handling/freight often sit after the item grid
     existing = {_charge_key(it.description) for it in cleaned}
@@ -2222,9 +2689,14 @@ TOTAL_ANCHORS = [
 ]
 
 ROUND_OFF_RE = re.compile(
-    r"round\s*off(?:\s*amount)?|rounded\s*off|rounding|"
-    r"add\s*/?\s*less\s*:\s*round|r\s*/?\s*off|r\.?\s*off",
+    r"round\s*off(?:\s*amount)?|rounded\s*off|rounding(?:\s*(?:off|adjustment))?|"
+    r"add\s*/?\s*less\s*:\s*round|r\s*/?\s*off|r\.?\s*off|"
+    r"(?:add\s*/?\s*less\s*)?\badjustments?\b",
     re.IGNORECASE,
+)
+_ROUND_OFF_EXCLUDE_RE = re.compile(
+    r"(?i)fuel|true\s*up|tariff|surcharge|freight|packing|cost\s*adjustment|"
+    r"stock|inventory|advance"
 )
 # Signed amount near round-off: -0.20, (0.20), 0.03, Less 0.20
 SIGNED_AMOUNT_RE = re.compile(
@@ -2263,9 +2735,11 @@ def _signed_amount_in(text: str) -> Optional[float]:
 
 
 def _extract_round_off(lines: List[Line]) -> Optional[float]:
-    """Find an explicitly labeled Round Off amount on the invoice."""
+    """Find an explicitly labeled Round Off / Adjustment amount on the invoice."""
     for i, ln in enumerate(lines):
         if not ROUND_OFF_RE.search(ln.text):
+            continue
+        if _ROUND_OFF_EXCLUDE_RE.search(ln.text):
             continue
         # Prefer amount on the same line (often "Round Off -0.20")
         amt = _signed_amount_in(ln.text)
@@ -2756,6 +3230,7 @@ def extract_all(pages: List[Page], ocr_memory: Optional[dict] = None) -> Invoice
         result.warnings.append("no pages found")
         result.needs_review = True
         return result
+    apply_ocr_spacing(pages)
 
     layout_col_x = None
     if ocr_memory and pages:

@@ -40,7 +40,10 @@ class LineItem(BaseModel):
     quantity: float = 0
     unit_price: float = 0
     total: float = 0
-    # qty * rate − total when they disagree (paisa / rounding); 0 when they tally
+    # Absolute discount ₹ when printed; Disc% is stored as the percent value
+    # (e.g. 5.0 for 5%). 0 when the column is blank / zero.
+    discount: float = 0
+    # qty * rate − discount − total when they disagree (paisa / rounding)
     round_off: float = 0
 
 

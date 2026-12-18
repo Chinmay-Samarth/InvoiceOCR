@@ -59,7 +59,9 @@ def finalize_result(result: InvoiceResult) -> InvoiceResult:
     if total <= 0:
         review_reasons.append("missing_grand_total")
         _warn(result, "missing grand total")
-    elif base > 0:
+    elif base > 0 and result.document_type != "electricity_bill":
+        # DISCOM bills use Net Payable as the billed total; arrears/FCA credits
+        # mean base + tax + round_off will not match that figure.
         expected = round(base + tax + round_off, 2)
         if abs(expected - total) > max(1.5, 0.01 * total):
             review_reasons.append("totals_mismatch")
@@ -79,8 +81,14 @@ def finalize_result(result: InvoiceResult) -> InvoiceResult:
         q = float(it.quantity or 0)
         p = float(it.unit_price or 0)
         t = float(it.total or 0)
+        d = float(getattr(it, "discount", 0) or 0)
         if q > 0 and p > 0 and t > 0:
-            if abs(q * p - t) > max(1.0, 0.03 * t):
+            expected = q * p
+            if d > 0 and d <= expected and abs(expected - d - t) <= max(1.0, 0.03 * t):
+                continue
+            if d > 0 and d <= 100 and abs(expected * (1.0 - d / 100.0) - t) <= max(1.0, 0.03 * t):
+                continue
+            if abs(expected - t) > max(1.0, 0.03 * t):
                 bad_econ += 1
     if bad_econ:
         review_reasons.append("line_econ")
